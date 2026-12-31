@@ -588,6 +588,15 @@ func unitChecks() {
               "manual output survives main display changes without virtual screens")
         check(Arrangement.savedOrigin(planned, home: plannedHome, plannedHome: liveHome) == requested,
               "restore only the displaced output using the manual plan")
+        check(UI.manualFrameInterval(for: nil, displayFPS: 120) == nil &&
+              UI.manualFrameInterval(for: .launchpad, displayFPS: 120) == nil,
+              "normal view and Launchpad keep the native display link")
+        check(UI.manualFrameInterval(for: .missionControl, displayFPS: 120) == 1.0 / 60 &&
+              UI.manualFrameInterval(for: .missionControl, displayFPS: 50) == 1.0 / 50,
+              "Mission Control runs independently at up to 60 Hz")
+        check(UI.manualFrameInterval(for: .missionControl, displayFPS: 0) == nil &&
+              UI.manualFrameInterval(for: .missionControl, displayFPS: .nan) == nil,
+              "no unbounded overview timer for an invalid display rate")
         check(UI.detect(dockLayers: [20, 18]) == .missionControl &&
               UI.detect(dockLayers: [27, 29]) == .launchpad &&
               UI.detect(dockLayers: [20]) == nil && UI.detect(dockLayers: [24, 27]) == nil,

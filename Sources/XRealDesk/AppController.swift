@@ -262,10 +262,7 @@ final class AppController: ObservableObject {
         hid.onWornChange = { [weak self] worn in self?.wornChanged(worn) }
         hid.start()
 
-        if let device = MTLCreateSystemDefaultDevice() {
-            renderer = Renderer(device: device, pixelFormat: .bgra8Unorm_srgb)
-        }
-        if renderer == nil { Log.error("Metal unavailable; cannot render") }
+        ensureRenderer()
 
         cursor.gazeFollowEnabled = settings.cursorFollowsGaze
         hotkeys.handler = { [weak self] in self?.handleHotkey($0) }
@@ -823,7 +820,16 @@ final class AppController: ObservableObject {
         }
     }
 
+    private func ensureRenderer() {
+        guard renderer == nil else { return }
+        if let device = MTLCreateSystemDefaultDevice() {
+            renderer = Renderer(device: device, pixelFormat: .bgra8Unorm_srgb)
+        }
+        if renderer == nil { Log.error("Metal unavailable; cannot render") }
+    }
+
     private func ensureWindow(on screen: NSScreen?) {
+        ensureRenderer()
         guard let renderer else { return }
         if window == nil {
             let w = GlassesWindow(screen: screen, preview: preview)
@@ -963,13 +969,20 @@ final class AppController: ObservableObject {
     /// A fresh output window and compositor (its own frame lock and display link), keeping the
     /// virtual screens and captures. Used when the renderer stalls.
     private func recreateRenderer() {
-        compositor?.stop()
-        compositor = nil
+        detachCompositor()
         if let o = screenChangeObserver { NotificationCenter.default.removeObserver(o); screenChangeObserver = nil }
         stopUITimer()
         window?.orderOut(nil)
         window = nil
         scheduleReconcile()
+    }
+
+    private func detachCompositor() {
+        // A timed-out thread still owns its compositor, layer and renderer until
+        // threadMain exits. Retire that renderer with it. The next window gets a
+        // fresh one without waiting for a second stall or racing a cache clear.
+        if compositor?.stop() == false { renderer = nil }
+        compositor = nil
     }
 
     private func stopEverything() {
@@ -981,10 +994,9 @@ final class AppController: ObservableObject {
         displaySlots = []
         activeScreenCount = 0
         windows.invalidateFocus()
-        compositor?.stop()
-        compositor = nil
+        detachCompositor()
         stopUITimer()
-        renderer?.forgetAll()   // stop() waited for the render thread to exit
+        renderer?.forgetAll()
         if let o = screenChangeObserver { NotificationCenter.default.removeObserver(o); screenChangeObserver = nil }
         window?.orderOut(nil)
         window = nil
@@ -1968,10 +1980,17 @@ final class AppController: ObservableObject {
             let old = ((try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? [])
                 .filter { $0.hasPrefix("stall-") }.sorted().dropLast(3)
             old.forEach { try? FileManager.default.removeItem(at: dir.appendingPathComponent($0)) }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in self?.recreateRenderer() }
+            let stalledAt = out.lastFrameAt
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self, weak compositor] in
+                guard let self, let compositor, self.compositor === compositor,
+                      compositor.isRunning, !self.glassesOff, self.window?.isVisible == true,
+                      compositor.output.lastFrameAt == stalledAt,
+                      CACurrentMediaTime() - self.watchdogArmedAt > 1.5 else { return }
+                self.recreateRenderer()
+            }
             return
         }
-        if out.needsResync, !glassesOff, let w = window, w.isVisible, now - lastResync > 3 {
+        if overview?.kind != .missionControl, out.needsResync, !glassesOff, let w = window, w.isVisible, now - lastResync > 3 {
             lastResync = now
             compositor.clearResyncRequest()
             compositor.stop()
@@ -1981,7 +2000,8 @@ final class AppController: ObservableObject {
         if everyFPS.due(now), !glassesOff, let w = window, w.isVisible {
             let target = effectiveRenderFPS(for: w.screen)
             // Ignore low fps when Adaptive Idle-Save is intentionally pausing frames.
-            if target > 0, out.fps > 0, out.idlePercent < 50, out.fps < Double(target) * 0.85 {
+            if overview?.kind != .missionControl, target > 0, out.fps > 0,
+               out.idlePercent < 50, out.fps < Double(target) * 0.85 {
                 slowSeconds += 1
                 if slowSeconds >= 10, now - lastResync > 60 {
                     lastResync = now
@@ -2052,6 +2072,7 @@ final class AppController: ObservableObject {
         if let overview, let slot = displaySlots.first(where: { $0.index == overview.index }) {
             c.overviewLayout = SystemOverview.layout(index: slot.index, size: slot.pointSize,
                                                       calibration: hid.calibration)
+            if c.overviewLayout != nil { c.overviewKind = overview.kind }
         }
         c.style = Renderer.Style(sharpen: effectiveSharpen, cornerRadius: Float(settings.cornerRadius),
                                  supersample: effectiveSupersample, lensCorrection: settings.lensCorrection,

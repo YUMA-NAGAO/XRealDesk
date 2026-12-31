@@ -14,6 +14,7 @@ final class Compositor: NSObject, CAMetalDisplayLinkDelegate, @unchecked Sendabl
     struct Config {
         var layout = ScreenLayout()
         var overviewLayout: ScreenLayout?
+        var overviewKind: SystemOverview?
         var style = Renderer.Style()
         var mode: TrackingMode = .anchored
         var predictionSeconds: Double = 0.014
@@ -143,11 +144,13 @@ final class Compositor: NSObject, CAMetalDisplayLinkDelegate, @unchecked Sendabl
     private final class RenderThread: @unchecked Sendable {
         let alive = OSAllocatedUnfairLock(initialState: true)
         /// Signalled when the thread has finished its last frame and exited.
-        let exited = DispatchSemaphore(value: 0)
+        let exited = DispatchGroup()
+        init() { exited.enter() }
         let runLoopLock = OSAllocatedUnfairLock<CFRunLoop?>(uncheckedState: nil)
         var isAlive: Bool { alive.withLock { $0 } }
     }
     private var current: RenderThread?   // main thread only
+    private var restartAfterExit: Int?   // latest requested FPS, cancelled by an explicit stop
 
     // Render-thread-only state.
     private var anchor = simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
@@ -269,12 +272,19 @@ final class Compositor: NSObject, CAMetalDisplayLinkDelegate, @unchecked Sendabl
     /// The config and its version change together (one lock): a frame can never draw an old config
     /// under the new version, which the unchanged-frame check would then keep on screen.
     func update(_ config: Config) {
-        configLock.withLock { c in
+        let clockChanged = configLock.withLock { c in
+            let toggle = (c.overviewKind == .missionControl) != (config.overviewKind == .missionControl)
             let version = c.version + 1
             c = config
             c.version = version
+            return toggle
         }
         wake()
+        if clockChanged, let rl = current?.runLoopLock.withLock({ $0 }) {
+            // Interrupt the 250 ms idle heartbeat. The render thread owns both clocks.
+            CFRunLoopStop(rl)
+            CFRunLoopWakeUp(rl)
+        }
     }
     func send(_ command: Command) { commandLock.withLock { $0.append(command) }; wake() }
     func setCaptures(_ captures: [Int: DisplayCapture]) { capturesLock.withLock { $0 = captures }; wake() }
@@ -358,6 +368,11 @@ final class Compositor: NSObject, CAMetalDisplayLinkDelegate, @unchecked Sendabl
     private func unpark() {
         parkLock.withLockUnchecked { $0.parked = nil }
         guard let l = renderLink, l.isPaused else { return }
+        resetFrameTiming()
+        l.isPaused = false
+    }
+
+    private func resetFrameTiming() {
         let now = CACurrentMediaTime()
         unchangedStreak = 0
         lastTarget = 0; lastCallbackAt = 0; lateRamp = 0
@@ -365,7 +380,6 @@ final class Compositor: NSObject, CAMetalDisplayLinkDelegate, @unchecked Sendabl
         fpsWindowStart = now; frameCount = 0; renderedInWindow = 0
         lastFrameTime = now - 1.0 / Double(targetFPS)
         lastFrameView = nil
-        l.isPaused = false
     }
     var output: Output { outputLock.withLock { $0 } }
     func clearResyncRequest() { outputLock.withLock { $0.needsResync = false } }
@@ -377,10 +391,23 @@ final class Compositor: NSObject, CAMetalDisplayLinkDelegate, @unchecked Sendabl
 
     func start(fps: Int) {
         let f = Float(min(max(fps, 30), 240))
-        if current != nil, f == targetFPS { return }
-        if current != nil, !stop() {
-            Log.error("Skipping duplicate render thread start while previous render thread is still exiting")
-            return
+        if let previous = current {
+            if previous.isAlive, f == targetFPS { return }
+            if !previous.isAlive || !stop() {
+                // Let a slow stop finish before reusing the same layer or caches.
+                // Coalesce rate changes and ignore notifications from retired loops.
+                if restartAfterExit == nil {
+                    previous.exited.notify(queue: .main) { [weak self, weak previous] in
+                        guard let self, let previous, self.current === previous,
+                              let rate = self.restartAfterExit else { return }
+                        self.restartAfterExit = nil
+                        self.current = nil
+                        self.start(fps: rate)
+                    }
+                }
+                restartAfterExit = fps
+                return
+            }
         }
         targetFPS = f
         let ctx = RenderThread()
@@ -393,6 +420,7 @@ final class Compositor: NSObject, CAMetalDisplayLinkDelegate, @unchecked Sendabl
 
     @discardableResult
     func stop() -> Bool {
+        restartAfterExit = nil
         guard let ctx = current else { return true }
         ctx.alive.withLock { $0 = false }
         if let rl = ctx.runLoopLock.withLock({ $0 }) { CFRunLoopStop(rl); CFRunLoopWakeUp(rl) }
@@ -475,22 +503,53 @@ final class Compositor: NSObject, CAMetalDisplayLinkDelegate, @unchecked Sendabl
         if r != KERN_SUCCESS { Log.error("Render thread: real-time scheduling unavailable (\(r))") }
     }
 
-    private func threadMain(_ ctx: RenderThread) {
-        makeRealtime()
-        let rl = CFRunLoopGetCurrent()!
-        ctx.runLoopLock.withLock { $0 = rl }
+    private func attachDisplayLink() {
         let link = CAMetalDisplayLink(metalLayer: layer)
         link.delegate = self
         link.preferredFrameRateRange = CAFrameRateRange(minimum: targetFPS, maximum: targetFPS, preferred: targetFPS)
         link.preferredFrameLatency = 2
         link.add(to: .current, forMode: .default)
         renderLink = link
-        // Keep the run loop parked cleanly even when `link.isPaused == true`.
+    }
+
+    private func threadMain(_ ctx: RenderThread) {
+        makeRealtime()
+        let rl = CFRunLoopGetCurrent()!
+        ctx.runLoopLock.withLock { $0 = rl }
+        // Keep the run loop alive while the link is paused or detached.
         let keepAlivePort = NSMachPort()
         RunLoop.current.add(keepAlivePort, forMode: .default)
         installPresentationFeedback()
         Log.info("Render thread started (\(Int(targetFPS)) Hz)")
         while ctx.isAlive {
+            let kind = configLock.withLock { $0.overviewKind }
+            if let interval = SystemOverview.manualFrameInterval(for: kind, displayFPS: targetFPS) {
+                // The macOS 15 WindowServer can stop delivering callbacks for the
+                // entire overview. Do not compete with the link for Metal drawables.
+                if let link = renderLink {
+                    link.invalidate()
+                    renderLink = nil
+                    parkLock.withLockUnchecked { $0.parked = nil }
+                    resetFrameTiming()
+                    clearResyncRequest()
+                }
+                let now = CACurrentMediaTime()
+                autoreleasepool {
+                    frame(presentAt: now + interval, deadline: now, manualInterval: interval) {
+                        guard ctx.isAlive, let drawable = self.layer.nextDrawable(), ctx.isAlive else { return nil }
+                        return drawable
+                    }
+                }
+                if ctx.isAlive {
+                    CFRunLoopRunInMode(.defaultMode, max(0.001, now + interval - CACurrentMediaTime()), false)
+                }
+                continue
+            }
+            if renderLink == nil {
+                // Rebind even if the old link never resumed after Mission Control.
+                resetFrameTiming()
+                attachDisplayLink()
+            }
             CFRunLoopRunInMode(.defaultMode, 0.25, false)
             // 4 Hz heartbeat while parked keeps stall watchdog happy and catches any missed pointer wake.
             if renderLink?.isPaused == true {
@@ -504,11 +563,11 @@ final class Compositor: NSObject, CAMetalDisplayLinkDelegate, @unchecked Sendabl
             }
         }
         parkLock.withLockUnchecked { $0.parked = nil }
+        renderLink?.invalidate()
         renderLink = nil
         RunLoop.current.remove(keepAlivePort, forMode: .default)
-        link.invalidate()
         Log.info("Render thread stopped")
-        ctx.exited.signal()
+        ctx.exited.leave()
     }
 
     /// Serializes frames: during a stop→start handover the old thread may still be finishing one.
@@ -519,7 +578,8 @@ final class Compositor: NSObject, CAMetalDisplayLinkDelegate, @unchecked Sendabl
     }
 
     /// One frame. `presentAt`: when it reaches the glasses; `deadline`: when rendering must be done.
-    private func frame(presentAt: CFTimeInterval, deadline: CFTimeInterval, drawable: () -> CAMetalDrawable?) {
+    private func frame(presentAt: CFTimeInterval, deadline: CFTimeInterval,
+                       manualInterval: TimeInterval? = nil, drawable: () -> CAMetalDrawable?) {
         frameMutex.lock()
         defer { frameMutex.unlock() }
         let wakeSeqAtStart = parkLock.withLockUnchecked { $0.wakeSeq }
@@ -530,7 +590,7 @@ final class Compositor: NSObject, CAMetalDisplayLinkDelegate, @unchecked Sendabl
         let inOverview = cfg.overviewLayout != nil
         let layout = cfg.overviewLayout ?? cfg.layout
 
-        let nominal = 1.0 / Double(targetFPS)
+        let nominal = manualInterval ?? (1.0 / Double(targetFPS))
         let viewDt = Float(lastTarget > 0 ? min(max(presentAt - lastTarget, nominal), 0.1) : nominal)
         if lastTarget > 0 {
             let gap = presentAt - lastTarget
@@ -995,7 +1055,8 @@ final class Compositor: NSObject, CAMetalDisplayLinkDelegate, @unchecked Sendabl
         if let fps { out.fps = fps }
         if let presentedWindowFPS { out.presentedFPS = presentedWindowFPS }
         if let idleWindowPct { out.idlePercent = idleWindowPct }
-        out.lastFrameAt = now
+        // A timer tick without a drawable must not mask a real stall.
+        if manualInterval == nil || unchanged || renderedThisFrame { out.lastFrameAt = now }
         let published = out
         outputLock.withLock { $0 = published }
 

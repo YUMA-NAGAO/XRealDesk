@@ -34,6 +34,8 @@ final class MetalHostView: NSView {
         metalLayer.colorspace = CGColorSpace(name: CGColorSpace.sRGB)
         metalLayer.framebufferOnly = true
         metalLayer.maximumDrawableCount = 3
+        // Keep manual drawable acquisition bounded during an overview or display detach.
+        metalLayer.allowsNextDrawableTimeout = true
         metalLayer.displaySyncEnabled = true
         metalLayer.presentsWithTransaction = false
         metalLayer.wantsExtendedDynamicRangeContent = false

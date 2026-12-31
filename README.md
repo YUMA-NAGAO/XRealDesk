@@ -1,6 +1,6 @@
 <p align="center"><img src="docs/readme-banner.png" width="100%" alt="XRealDesk · Your Mac screens, in your glasses."></p>
 
-## XRealDesk 1.2.2
+## XRealDesk 1.2.3 candidate
 
 This fork of [PlunderStruck/XRealDesk](https://github.com/PlunderStruck/XRealDesk) includes the Mac display in the workspace by default. It also includes the M1 Eco rendering changes and a fix for Mission Control and Launchpad.
 
@@ -9,6 +9,8 @@ This fork of [PlunderStruck/XRealDesk](https://github.com/PlunderStruck/XRealDes
 - Leave the Dock where you like it. XRealDesk places its glasses output on the opposite side of the desktop without changing macOS preferences.
 - Open Mission Control with **Control + ↑** or your usual gesture. The glasses temporarily center the selected display, including the Spaces bar. Move the pointer to another display to see its windows.
 - On macOS versions with Launchpad, open it as usual. The glasses center the display containing the app grid. Close either overview to return to the normal layout.
+
+Mission Control uses an independent render timer at up to 60 Hz while the overview is visible. Closing the overview reconnects the renderer to the glasses’ refresh rate.
 
 Detection uses full-screen Dock window layers observed on macOS 15. It depends on how macOS draws these views and may need updates on other versions. The placement tests cover all four edges, including a simulated top Dock.
 
@@ -128,6 +130,12 @@ which gives the smoothest text at some GPU cost. **Text sharpening** helps when 
 
 The IMU protocol comes from the community reverse-engineering in
 [nrealAirLinuxDriver](https://gitlab.com/TheJackiMonster/nrealAirLinuxDriver). XRealDesk talks to the glasses directly and doesn't need the XREAL SDK or any driver.
+
+## Testing the overview renderer
+
+Run `bash scripts/check-overview.sh` from a logged-in macOS session. It opens a small temporary Metal window with synthetic content. It checks transitions between normal rendering, Mission Control and Launchpad, including missing drawables and shutdown during a pending frame. It leaves the installed app and screen recording permissions untouched.
+
+For a hardware check, open Mission Control with windows on both captured screens. Keep it open for at least ten seconds, move the pointer to the other screen and close the overview. Verify that the selection follows the pointer and the normal layout returns immediately. Repeat with Launchpad.
 
 ## Development commands
 

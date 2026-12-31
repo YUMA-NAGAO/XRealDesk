@@ -5,6 +5,14 @@ import Foundation
 public enum SystemOverview: Equatable, Sendable {
     case missionControl, launchpad
 
+    /// Mission Control can stop Metal display-link callbacks on the glasses.
+    /// The head-locked screen only needs the desktop refresh rate. Launchpad
+    /// and normal head tracking continue to use the display link.
+    public static func manualFrameInterval(for kind: Self?, displayFPS: Float) -> TimeInterval? {
+        guard kind == .missionControl, displayFPS > 0, displayFPS.isFinite else { return nil }
+        return 1 / Double(min(displayFPS, 60))
+    }
+
     // Observed on macOS 15. Only match pairs of full-display Dock surfaces.
     // A menu, the Dock strip, or a normal window at the same level must not qualify.
     public static func detect(dockLayers: Set<Int>) -> Self? {
