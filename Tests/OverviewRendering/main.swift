@@ -156,11 +156,18 @@ let ticker = Timer.scheduledTimer(withTimeInterval: 1.0 / 30, repeats: true) { t
         ticker.invalidate()
         if !stopDuringWait() { failed = true }
         let resumedAt = CACurrentMediaTime()
+        // Feed the same changing scene after restarting. A static frame may be
+        // coalesced by WindowServer and is not proof of sustained presentation.
+        let changes = Timer.scheduledTimer(withTimeInterval: 1.0 / 30, repeats: true) { _ in
+            compositor.setOverlay([], hideScreens: false)
+        }
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) {
+            changes.invalidate()
             let resumed = compositor.output
             let presented = layer.shown.withLock { $0 }
-            if resumed.lastFrameAt <= resumedAt || resumed.gaze != 1 || presented < 1 { failed = true }
-            print("New frames after a timed-out stop and immediate restart", presented)
+            let age = CACurrentMediaTime() - resumed.lastFrameAt
+            if resumed.lastFrameAt <= resumedAt || age > 0.45 || resumed.gaze != 1 || presented < 10 { failed = true }
+            print("Post-timeout presentations", presented, "age", Int(age * 1000), "ms", "screen", resumed.gaze ?? -1)
             if !compositor.stop() { failed = true }
             print(failed ? "FAIL" : "PASS", "overview transitions and display-link recovery")
             exit(failed ? 1 : 0)
