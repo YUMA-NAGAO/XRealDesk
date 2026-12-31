@@ -15,8 +15,14 @@ struct ControlPanel: View {
             PanelHeader(app: app, live: app.live)
             if let problem { problemBanner(problem) }
             Card(padding: 10) {
+                EcoTelemetry(eco: app.eco)
+                Toggle("120Hz Adaptive Idle-Save", isOn: $settings.adaptiveIdleSave)
+                    .toggleStyle(.switch).controlSize(.mini).font(.callout)
+            }
+            Card(padding: 10) {
                 LayoutMap(app: app, live: app.live, settings: settings)
                     .frame(height: 128)
+                ScreenChips(app: app, live: app.live, settings: settings)
                 PresetTiles(settings: settings, columns: 6, height: 38)
                 HStack(spacing: 10) {
                     Stepper(value: $settings.screenCount, in: 1...Settings.maxScreens) {
@@ -31,6 +37,11 @@ struct ControlPanel: View {
                     .disabled(settings.screenCount < 2)
                 }
                 .font(.callout)
+                Toggle(settings.includeMacScreen
+                       ? "Include Mac screen (Mac + \(settings.virtualCount) virtual)"
+                       : "Include Mac screen (virtual only)",
+                       isOn: $settings.includeMacScreen)
+                    .toggleStyle(.switch).controlSize(.mini).font(.caption)
             }
             Card(padding: 12) {
                 ValueSlider(symbol: "arrow.up.left.and.arrow.down.right", title: "Size", value: $settings.screenWidthDegrees,
@@ -138,7 +149,13 @@ struct PanelHeader: View {
 
     private var pill: String {
         if app.glassesOffFace { return "Paused" }
-        if ready { return live.sideBySide ? "3D · \(Int(live.renderFPS.rounded())) fps" : "\(Int(live.renderFPS.rounded())) fps" }
+        if ready {
+            let fps = app.settings.adaptiveIdleSave ? "\(app.rawEco.refreshHz) Hz" : "\(Int(live.renderFPS.rounded())) fps"
+            if live.thermalLabel.hasPrefix("Hot") || live.thermalLabel.hasPrefix("Critical") {
+                return "Cooling · \(fps)"
+            }
+            return live.sideBySide ? "3D · \(fps)" : fps
+        }
         switch app.glassesState {
         case .searching: return "Not connected"
         case .connecting: return "Connecting"
@@ -204,8 +221,17 @@ struct LayoutMap: View {
                                                    startPoint: p.center.applying(.init(translationX: 0, y: -40)),
                                                    endPoint: p.center.applying(.init(translationX: 0, y: 40))))
                         ctx.stroke(p.path, with: .color(cursor ? .white.opacity(0.95) : .white.opacity(0.22)), lineWidth: cursor ? 1.6 : 0.8)
-                        ctx.draw(Text("\(p.index + 1)").font(.system(size: 11, weight: .bold, design: .rounded))
-                                    .foregroundStyle(.white.opacity(gazed ? 1 : 0.8)), at: p.center)
+                        let isMac = p.index == settings.macSlot
+                        let labelText = isMac ? (p.path.boundingRect.width > 56 ? "\(p.index + 1) · Mac" : "Mac") : "\(p.index + 1)"
+                        let resolved = ctx.resolve(Text(labelText).font(.system(size: 11, weight: .bold, design: .rounded))
+                            .foregroundStyle(.white.opacity(gazed ? 1 : 0.85)))
+                        if isMac {
+                            let s = resolved.measure(in: geo.size)
+                            let pill = CGRect(x: p.center.x - s.width / 2 - 5, y: p.center.y - s.height / 2 - 1,
+                                              width: s.width + 10, height: s.height + 2)
+                            ctx.fill(Path(roundedRect: pill, cornerRadius: pill.height / 2), with: .color(Brand.indigo.opacity(0.85)))
+                        }
+                        ctx.draw(resolved, at: p.center)
                     }
                     if let f = scene.frustum {
                         ctx.stroke(f.quad, with: .color(Brand.cyan.opacity(0.9)), style: StrokeStyle(lineWidth: 1.3, dash: [4, 3]))
@@ -219,10 +245,20 @@ struct LayoutMap: View {
             .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
             .contentShape(Rectangle())
             .onTapGesture(coordinateSpace: .local) { point in
-                if let hit = scene.panels.reversed().first(where: { $0.path.contains(point) }) { app.focus(screen: hit.index) }
+                if let i = Self.pick(scene.panels, at: point) { app.selectScreen(i) }
             }
         }
         .help("Your screens in 3D. The glowing one is where you're looking; the dashed frame is what the glasses show. Click a screen to bring it in front of you.")
+    }
+
+    private static func pick(_ panels: [Projected], at q: CGPoint, slop: CGFloat = 14) -> Int? {
+        if let hit = panels.reversed().first(where: { $0.path.contains(q) }) { return hit.index }
+        func gap(_ r: CGRect) -> CGFloat {
+            hypot(max(r.minX - q.x, 0, q.x - r.maxX), max(r.minY - q.y, 0, q.y - r.maxY))
+        }
+        return panels.map { ($0.index, gap($0.path.boundingRect)) }
+            .filter { $0.1 <= slop }
+            .min { $0.1 < $1.1 }?.0
     }
 
     private struct Scene {
@@ -254,11 +290,11 @@ struct LayoutMap: View {
             let steps = 10
             for i in 0...steps {
                 let s = p.arcCenter + (Float(i) / Float(steps) - 0.5) * p.size.x
-                let c = cam(layout.point(arc: s, height: p.height + p.size.y / 2)); pts.append(flat(c)); depth += c.z
+                let c = cam(layout.untiltedPoint(arc: s, height: p.height + p.size.y / 2)); pts.append(flat(c)); depth += c.z
             }
             for i in (0...steps).reversed() {
                 let s = p.arcCenter + (Float(i) / Float(steps) - 0.5) * p.size.x
-                let c = cam(layout.point(arc: s, height: p.height - p.size.y / 2)); pts.append(flat(c)); depth += c.z
+                let c = cam(layout.untiltedPoint(arc: s, height: p.height - p.size.y / 2)); pts.append(flat(c)); depth += c.z
             }
             outlines.append((p.index, pts, depth / Float(pts.count)))
         }
@@ -299,6 +335,59 @@ struct LayoutMap: View {
         let unit = CGFloat(layout.panels.first.map { $0.size.x } ?? 1) * scale / CGFloat(max(d * 1.5, 0.1))
         return Scene(panels: panels, viewer: toView(viewer2), unit: max(unit * 0.35, 18),
                      frustum: (frustum2.map(toView), quad))
+    }
+}
+
+struct ScreenChips: View {
+    let app: AppController
+    @ObservedObject var live: LiveState
+    @ObservedObject var settings: Settings
+
+    var body: some View {
+        HStack(spacing: 6) {
+            ForEach(0..<settings.screenCount, id: \.self) { i in
+                let gazed = live.gazeScreen == i
+                let hasCursor = live.cursorScreen == i
+                let isMac = settings.macSlot == i
+                Button { app.selectScreen(i) } label: {
+                    Text(isMac ? "\(i + 1) · Mac" : "\(i + 1)")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(gazed ? .white : .primary)
+                        .frame(maxWidth: .infinity, minHeight: 24)
+                        .background(Capsule().fill(gazed ? AnyShapeStyle(Brand.gradient) : AnyShapeStyle(Color.primary.opacity(0.08))))
+                        .overlay(Capsule().strokeBorder(Color.primary.opacity(hasCursor ? 0.85 : 0), lineWidth: 1.5))
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .help(i < 3 ? "Select screen \(i + 1)\(isMac ? " (Mac)" : "")  (⌃⌥\(i + 1))" : "Select screen \(i + 1)")
+            }
+        }
+    }
+}
+
+struct EcoTelemetry: View {
+    @ObservedObject var eco: EcoLive
+    var body: some View {
+        let s = eco.stats
+        let hot = s.thermal.hasPrefix("Hot") || s.thermal.hasPrefix("Critical")
+        HStack(spacing: 12) {
+            metric("Render", s.idlePercent > 0 ? "\(s.refreshHz) Hz · \(s.idlePercent)% idle" : "\(s.refreshHz) Hz")
+            metric("Capture", "≤\(s.captureCap) fps")
+            metric("GPU", s.gpuMs > 0 ? String(format: "%.2f ms", s.gpuMs) : "–")
+            Spacer(minLength: 0)
+            Label(hot ? "Cooling" : (s.lowPower ? "Low Power" : s.thermal),
+                  systemImage: hot ? "thermometer.high" : "leaf.fill")
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(hot ? Color.orange : Color.green)
+        }
+        .lineLimit(1)
+        .minimumScaleFactor(0.8)
+    }
+    private func metric(_ title: String, _ value: String) -> some View {
+        VStack(alignment: .leading, spacing: 1) {
+            Text(title).font(.caption2).foregroundStyle(.secondary)
+            Text(value).font(.caption.monospacedDigit().weight(.medium))
+        }
     }
 }
 

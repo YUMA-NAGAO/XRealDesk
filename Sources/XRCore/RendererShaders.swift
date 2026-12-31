@@ -46,6 +46,15 @@ public enum RendererShaders {
         }
     }
 
+    public struct EcoGrid {
+        public var eyeSize: SIMD2<Float>
+        public var cell: Float
+        public var pad: Float
+        public init(eyeSize: SIMD2<Float>, cell: Float = 24) {
+            self.eyeSize = eyeSize; self.cell = cell; self.pad = 0
+        }
+    }
+
     /// A world-locked shape on the layout surface (arc length, height; metres). kind (a.w):
     /// 0 filled circle (a.xy centre, a.z radius), 1 frame outline (a.xy centre, b.xy half size,
     /// b.z line width), 2 filled square (a.xy centre, a.z half size). color: linear RGB + opacity.
@@ -556,6 +565,118 @@ public enum RendererShaders {
             return float4(mix(lin, ov.rgb, ov.a), 1.0);
         }
         return float4(ov.rgb * ov.a, 1.0);
+    }
+
+    // --- 120Hz Ultra-Eco direct shader (M1 Air):
+    // Moves `surfaceAt()` (lens map fetch + cylinder intersection + atan2/sqrt) from 3x per pixel
+    // to 1x per 24px screen-space grid vertex, clips empty background pixels before rasterization
+    // via `clip_distance[4]`, and shades in FP16 (`half3`) with 4-tap box/subpixel AA + 4-tap CAS
+    // (8 taps max still, 4 taps turning, vs 49 taps in `directFragment`).
+    struct EcoGrid { float2 eyeSize; float cell; float pad; };
+    struct EcoVOut {
+        float4 position [[position]];
+        float2 uv [[user(uv)]];
+        half3 k [[user(k), flat]];
+        half3 kg [[user(kg), flat]];
+        float clip [[clip_distance]] [4];
+    };
+    struct EcoIn {
+        float4 position [[position]];
+        float2 uv [[user(uv), center_no_perspective]];
+        half3 k [[user(k), flat]];
+        half3 kg [[user(kg), flat]];
+    };
+    constexpr sampler ecoLin(filter::linear, address::clamp_to_edge);
+
+    vertex EcoVOut directEcoVertex(uint vid [[vertex_id]], uint row [[instance_id]],
+                                   constant DUniforms& u [[buffer(0)]], constant DPanel& p [[buffer(1)]],
+                                   constant EcoGrid& g [[buffer(3)]],
+                                   texture2d<float> map [[texture(0)]], sampler lin [[sampler(1)]]) {
+        float2 px = min(float2(float(vid >> 1), float(row + (vid & 1))) * g.cell, g.eyeSize);
+        float2 sy = 0.0;
+        bool hit = surfaceAt(px, u, map, lin, sy);
+        float ds = sy.x - p.arcCenter;
+        if (u.radius > 0.0) {
+            float turn = 2.0 * M_PI_F * u.radius;
+            ds -= turn * round(ds / turn);
+        }
+        float2 uv = float2(ds / p.width + 0.5, 0.5 - (sy.y - p.height) / p.panelHeight);
+        float2 m = 2.0 * u.distance * u.toCalibrated / u.focal / float2(p.width, p.panelHeight);
+        bool bad = !hit || abs(ds) > p.width;
+        EcoVOut o;
+        o.position = float4(px.x / g.eyeSize.x * 2.0 - 1.0, 1.0 - px.y / g.eyeSize.y * 2.0, 0.0, 1.0);
+        o.uv = uv;
+        float3 k = (1.0 - p.dim) * u.white.rgb;
+        o.k = half3(k);
+        o.kg = half3(pow(max(k, 1e-4), 1.0 / 2.4));
+        o.clip[0] = bad ? -1e6 : uv.x + m.x;
+        o.clip[1] = bad ? -1e6 : 1.0 + m.x - uv.x;
+        o.clip[2] = bad ? -1e6 : uv.y + m.y;
+        o.clip[3] = bad ? -1e6 : 1.0 + m.y - uv.y;
+        return o;
+    }
+
+    inline half3 ecoTap(texture2d<half> t, float2 uv) { return t.sample(ecoLin, uv, level(0)).rgb; }
+
+    inline half3 ecoShade(EcoIn in, constant DUniforms& u, constant DPanel& p,
+                          texture2d<half> tex, texture2d<half> cursor) {
+        float2 uv = in.uv, dx = dfdx(uv), dy = dfdy(uv);
+        half still = half(1.0 - u.motion);
+        half3 c = half3(0.35h, 0.37h, 0.40h);
+        if (p.hasTexture > 0.5) {
+            int sp = int(u.subpixel);
+            float2 A = (sp > 2 ? dy : dx) * (sp > 0 ? mix(0.25, 0.3333, float(still)) : 0.25);
+            float2 B = (sp > 2 ? dx : dy) * 0.25;
+            half3 lo = 0.5h * (ecoTap(tex, uv - A - B) + ecoTap(tex, uv - A + B));
+            half3 hi = 0.5h * (ecoTap(tex, uv + A - B) + ecoTap(tex, uv + A + B));
+            c = 0.5h * (lo + hi);
+            if (sp > 0) {
+                half3 d = (hi - lo) * 0.5h * still * half(0.5 + 0.5 * u.subpixelStrength);
+                c.r += (sp & 1) ? -d.r : d.r;
+                c.b += (sp & 1) ? d.b : -d.b;
+            }
+            if (u.sharpen > 0.001 && still > 0.02h) {
+                half3 n = ecoTap(tex, uv - dy), s = ecoTap(tex, uv + dy);
+                half3 e = ecoTap(tex, uv + dx), w = ecoTap(tex, uv - dx);
+                const half3 L = half3(0.299h, 0.587h, 0.114h);
+                half lc = dot(c, L);
+                half4 l = half4(dot(n, L), dot(s, L), dot(e, L), dot(w, L));
+                half mn = min(lc, min(min(l.x, l.y), min(l.z, l.w)));
+                half mx = max(lc, max(max(l.x, l.y), max(l.z, l.w)));
+                half g = -still * sqrt(saturate(min(mn, 1.0h - mx) / max(mx, 1e-3h))) / mix(8.0h, 5.0h, saturate(half(u.sharpen)));
+                c = saturate((c + (n + s + e + w) * g) / max(1.0h + 4.0h * g, 0.2h));
+            }
+        }
+        if (p.hasCursor > 0.5) {
+            float2 rs = p.cursorRect.zw - p.cursorRect.xy, cuv = (uv - p.cursorRect.xy) / rs;
+            if (all(cuv >= 0.0) && all(cuv <= 1.0)) {
+                half4 cc = cursor.sample(ecoLin, cuv, gradient2d(dx / rs, dy / rs));
+                c = cc.rgb + c * (1.0h - cc.a);
+            }
+        }
+        half3 e = max(in.k * c, in.kg * (c + 0.055h) - 0.055h);
+        float2 size = float2(p.width / p.panelHeight, 1.0);
+        float2 q = abs((uv - 0.5) * size) - (size * 0.5 - u.cornerRadius);
+        float aa = max(max(length(dx * size), length(dy * size)), 1e-5);
+        float mq = max(q.x, q.y);
+        if (mq > min(0.0, u.cornerRadius - 2.5 * aa)) {
+            half d = half(clamp((length(max(q, 0.0)) + min(mq, 0.0) - u.cornerRadius) / aa, -4.0, 4.0));
+            e = mix(e, half3(0.584h, 0.810h, 1.0h), smoothstep(-2.5h, -1.5h, d) * half(p.highlight) * 0.85h);
+            e *= sqrt(1.0h - smoothstep(-0.5h, 0.5h, d));
+        }
+        if (u.dither > 0.5) {
+            float2 r = in.position.xy + u.frame * 5.588238;
+            e += half((fract(52.9829189 * fract(dot(r, float2(0.06711056, 0.00583715)))) - 0.5) / 255.0);
+        }
+        return saturate(e);
+    }
+
+    fragment half4 directEcoFragment(EcoIn in [[stage_in]], constant DUniforms& u [[buffer(0)]],
+                                     constant DPanel& p [[buffer(1)]],
+                                     texture2d<half> cursor [[texture(1)]],
+                                     texture2d<half> tex [[texture(2)]]) {
+        half3 e = ecoShade(in, u, p, tex, cursor);
+        return half4(select(pow((e + 0.055h) / 1.055h, 2.4h), e / 12.92h, e <= 0.04045h), 1.0h);
     }
     """
 }

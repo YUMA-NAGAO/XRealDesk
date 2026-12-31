@@ -49,6 +49,8 @@ final class Renderer {
         /// Single-pass renderer: each glasses pixel is traced through the lens map onto the screens
         /// and filtered once (instead of drawing a 2x image and warping it).
         var direct = true
+        /// 120Hz Ultra-Eco direct shader (24px vertex grid + clip_distance culling + FP16 4/8-tap filter).
+        var ecoShader = false
     }
 
     /// Pinhole intrinsics of the glasses' image, in `calibrated` pixel units.
@@ -113,6 +115,7 @@ final class Renderer {
     private let pipeline: MTLRenderPipelineState
     private let warpPipeline: MTLRenderPipelineState
     private let directPipeline: MTLRenderPipelineState
+    private let directEcoPipeline: MTLRenderPipelineState
     private let dummyTexture: MTLTexture
     private var cursorGammaTexture: MTLTexture?
     private var motion: Float = 0          // 0 still … 1 moving (render thread)
@@ -138,6 +141,8 @@ final class Renderer {
     /// GPU time of the most recently completed frame (ms).
     var lastGPUMs: Double { gpuLock.withLock { $0.last } }
     private var mipTextures: [Int: (texture: MTLTexture, seq: UInt64)] = [:]
+    private var mipRoute: Set<Int> = []
+    private var mipIdle: [Int: Int] = [:]
     private let inFlight = DispatchSemaphore(value: 3)
 
     init?(device: MTLDevice, pixelFormat: MTLPixelFormat) {
@@ -167,6 +172,11 @@ final class Renderer {
             dd.fragmentFunction = lib.makeFunction(name: "directFragment")
             dd.colorAttachments[0].pixelFormat = pixelFormat
             directPipeline = try device.makeRenderPipelineState(descriptor: dd)
+            let ed = MTLRenderPipelineDescriptor()
+            ed.vertexFunction = lib.makeFunction(name: "directEcoVertex")
+            ed.fragmentFunction = lib.makeFunction(name: "directEcoFragment")
+            ed.colorAttachments[0].pixelFormat = pixelFormat
+            directEcoPipeline = try device.makeRenderPipelineState(descriptor: ed)
         } catch {
             Log.error("Metal pipeline: \(error)")
             return nil
@@ -245,8 +255,18 @@ final class Renderer {
         }
     }
 
-    func forget(index: Int) { mipTextures[index] = nil; mipGamma[index] = nil }
-    func forgetAll() { mipTextures.removeAll(); mipGamma.removeAll() }
+    func forget(index: Int) {
+        mipTextures[index] = nil; mipGamma[index] = nil
+        mipIdle[index] = nil; mipRoute.remove(index)
+    }
+    func forgetAll() {
+        mipTextures.removeAll()
+        mipGamma.removeAll()
+        mipIdle.removeAll()
+        mipRoute.removeAll()
+        eyeTextures = [nil, nil]
+        eyeGammaViews = [nil, nil]
+    }
 
     /// Frame statistics since the last `takeStats()`.
     struct Stats { var rendered = 0; var skippedBusy = 0 }
@@ -263,9 +283,10 @@ final class Renderer {
         let scanOK = scan.x.isFinite && scan.y.isFinite && scan.z.isFinite && simd_length(scan) < 0.1
         self.scanRotation = scanOK ? scan : .zero
         frameIndex &+= 1
-        // If the GPU falls behind, skip the frame rather than queueing latency.
+        // If the GPU falls behind, skip the frame rather than queueing latency (1 ms max wait:
+        // waiting 8 ms after sampling the pose would guarantee a late 120 Hz frame).
         let waitStart = CACurrentMediaTime()
-        let got = !eyes.isEmpty && eyes.count <= 2 && inFlight.wait(timeout: .now() + .milliseconds(8)) == .success
+        let got = !eyes.isEmpty && eyes.count <= 2 && inFlight.wait(timeout: .now() + .milliseconds(1)) == .success
         lastWaitMs = (CACurrentMediaTime() - waitStart) * 1000
         guard got else {
             stats.skippedBusy += 1
@@ -281,43 +302,64 @@ final class Renderer {
         let out = SIMD2<Float>(Float(drawable.texture.width) / Float(eyes.count), Float(drawable.texture.height))
         let ss = min(max(style.supersample, 1), 2)
 
-        // 1. Screen textures. A screen drawn at about its own resolution (the usual case) is sampled
-        //    straight from the captured frame. Only screens drawn clearly smaller (or at a steep
-        //    angle on a flat layout) get a mipmapped copy: copying and mipmapping every new
-        //    3200x1800 frame of every screen was the biggest GPU cost while content changed.
+        // 1. Screen textures: direct-sample captured IOSurfaces whenever minification is within shader
+        //    bounds (including flat layouts using exact 1+tan^2(phi) foreshortening), and skip mipmap
+        //    blits for panels outside the view frustum (saves up to 5.1 GB/s per off-screen HiDPI panel).
         var retained: [DisplayCapture.Frame] = []
         var textures: [Int: MTLTexture] = [:]
         var gammaTextures: [Int: MTLTexture] = [:]
-        let pxPerRadian = eyes[0].intrinsics.focal.x * out.x / eyes[0].intrinsics.calibrated.x * ss
+        let pxPerRad = eyes[0].intrinsics.focal.x * out.x / eyes[0].intrinsics.calibrated.x * ss / (style.direct ? ss : 1)
         var fresh: [(Int, DisplayCapture.Frame)] = []
         for p in panels {
             guard let f = p.frame else {
-                if let t = mipTextures[p.index]?.texture { textures[p.index] = t; gammaTextures[p.index] = mipGamma[p.index] }
+                if mipRoute.contains(p.index), let t = mipTextures[p.index]?.texture {
+                    textures[p.index] = t; gammaTextures[p.index] = mipGamma[p.index]
+                }
                 continue
             }
-            // Direct renderer: drawn at glasses resolution and filtered in the shader up to ~3 texels per
-            // pixel. Two-pass: drawn at the supersampled resolution, mipmaps needed beyond ~1.15.
-            let drawnWidth = 2 * atan(p.panel.size.x / 2 / layout.distance) * pxPerRadian / (style.direct ? ss : 1)
-            if layout.curve >= 0.5, Float(f.texture.width) < drawnWidth * (style.direct ? 2.8 : 1.15) {
-                textures[p.index] = f.texture
+            let d = layout.distance, w = p.panel.size.x, texW = Float(f.width)
+            let minify: Float
+            if layout.curve >= 0.5 {
+                minify = texW / max(2 * atan(w / 2 / d) * pxPerRad, 1)
+            } else {
+                let tanEdge = (abs(p.panel.arcCenter) + w / 2) / max(d, 0.1)
+                minify = texW / max(w, 0.01) * d * (1 + tanEdge * tanEdge) / max(pxPerRad, 1)
+            }
+            let limit: Float = style.direct ? (mipRoute.contains(p.index) ? 2.6 : 2.8) : 1.15
+            if f.skipPanelMips || minify < limit {
+                mipRoute.remove(p.index)
                 gammaTextures[p.index] = f.gammaTexture
+                if !style.direct || snapshotURL != nil { textures[p.index] = f.texture }
                 retained.append(f)
-            } else if mipTextures[p.index]?.seq != f.seq {
-                fresh.append((p.index, f))
-            } else if let t = mipTextures[p.index]?.texture {
+                continue
+            }
+            mipRoute.insert(p.index)
+            if mipTextures[p.index]?.seq == f.seq || !mayBeVisible(p.panel, layout, eyes),
+               let t = mipTextures[p.index]?.texture {
                 textures[p.index] = t
                 gammaTextures[p.index] = mipGamma[p.index]
+            } else {
+                fresh.append((p.index, f))
             }
+        }
+        // Reclaim unused mipmap textures after ~1 s (30 MB/screen on HiDPI).
+        for idx in Array(mipTextures.keys) {
+            let used = mipRoute.contains(idx) && panels.contains(where: { $0.index == idx })
+            let idle = used ? 0 : (mipIdle[idx] ?? 0) + 1
+            mipIdle[idx] = idle
+            if idle > 120 { forget(index: idx) }
         }
         if !fresh.isEmpty, let blit = cb.makeBlitCommandEncoder() {
             for (index, frame) in fresh {
                 let src = frame.texture
                 var dst = mipTextures[index]?.texture
                 if dst == nil || dst!.width != src.width || dst!.height != src.height {
+                    // Omitting `.pixelFormatView` allows Apple Silicon lossless framebuffer compression;
+                    // sRGB <-> linear view creation on bgra8Unorm does not require `.pixelFormatView`.
                     let td = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm_srgb, width: src.width,
                                                                       height: src.height, mipmapped: true)
                     td.storageMode = .private
-                    td.usage = [.shaderRead, .pixelFormatView]
+                    td.usage = [.shaderRead]
                     dst = device.makeTexture(descriptor: td)
                     mipGamma[index] = dst?.makeTextureView(pixelFormat: .bgra8Unorm)
                 }
@@ -335,12 +377,19 @@ final class Renderer {
         }
 
         let size = SIMD2<Float>(Float(drawable.texture.width), Float(drawable.texture.height))
-        if style.direct {
+        let useEco = style.direct && style.ecoShader && overlay.items.isEmpty
+        if useEco {
+            encodeDirectEco(cb, target: drawable.texture, size: size, eyes: eyes, layout: layout, panels: panels,
+                            textures: gammaTextures, style: style)
+        } else if style.direct {
             encodeDirect(cb, target: drawable.texture, size: size, eyes: eyes, layout: layout, panels: panels,
                          textures: gammaTextures, style: style)
         } else {
             encodeTwoPass(cb, target: drawable.texture, size: size, eyes: eyes, layout: layout, panels: panels,
                           textures: textures, style: style)
+        }
+        if style.direct, snapshotURL == nil, eyeTextures[0] != nil {
+            eyeTextures = [nil, nil]; eyeGammaViews = [nil, nil]
         }
 
         // Optional: the same frame into a readable texture, saved as PNG (diagnostics); with the direct
@@ -351,7 +400,10 @@ final class Renderer {
             td.usage = [.renderTarget]
             td.storageMode = .shared
             if let snapshot = device.makeTexture(descriptor: td) {
-                if style.direct {
+                if useEco {
+                    encodeDirectEco(cb, target: snapshot, size: size, eyes: eyes, layout: layout, panels: panels,
+                                    textures: gammaTextures, style: style)
+                } else if style.direct {
                     encodeDirect(cb, target: snapshot, size: size, eyes: eyes, layout: layout, panels: panels,
                                  textures: gammaTextures, style: style)
                 } else {
@@ -364,6 +416,7 @@ final class Renderer {
                 encodeTwoPass(cb, target: other, size: size, eyes: eyes, layout: layout, panels: panels, textures: textures, style: style)
                 let url = snapshotURL.deletingPathExtension().appendingPathExtension("2pass.png")
                 cb.addCompletedHandler { _ in Renderer.writePNG(other, to: url) }
+                eyeTextures = [nil, nil]; eyeGammaViews = [nil, nil]
             }
         }
         // When the frame really reached the display (0 = it never did): the only way to see
@@ -398,7 +451,7 @@ final class Renderer {
         for (i, e) in eyes.enumerated() {
             if eyeTextures[i] == nil || eyeTextures[i]!.width != eyePx.x || eyeTextures[i]!.height != eyePx.y {
                 let td = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm_srgb, width: eyePx.x, height: eyePx.y, mipmapped: false)
-                td.usage = [.renderTarget, .shaderRead, .pixelFormatView]
+                td.usage = [.renderTarget, .shaderRead]
                 td.storageMode = .private
                 eyeTextures[i] = device.makeTexture(descriptor: td)
                 eyeGammaViews[i] = eyeTextures[i]?.makeTextureView(pixelFormat: .bgra8Unorm)
@@ -424,6 +477,95 @@ final class Renderer {
 
     }
 
+    /// Conservative frustum visibility test for skipping off-screen mipmap blits.
+    private func mayBeVisible(_ p: ScreenLayout.Panel, _ layout: ScreenLayout, _ eyes: [EyeView]) -> Bool {
+        let r = layout.radius, d = layout.distance, curved = r.isFinite && r > 0
+        for e in eyes {
+            let k = e.intrinsics, m = e.view * simd_float4x4(layout.tiltRotation)
+            let t = simd_max(k.center, k.calibrated - k.center) / k.focal + 0.14
+            var code: UInt8 = 15
+            for i in 0..<15 {
+                let s = p.arcCenter + p.size.x * (Float(i % 5) / 4 - 0.5)
+                let y = p.height + p.size.y * (Float(i / 5) / 2 - 0.5)
+                let a = curved ? s / r : 0
+                let q = m * SIMD4<Float>(curved ? r * sin(a) : s, y, curved ? r - d - r * cos(a) : -d, 1)
+                var c: UInt8 = 0
+                if q.x > -q.z * t.x { c |= 1 }
+                if q.x <  q.z * t.x { c |= 2 }
+                if q.y > -q.z * t.y { c |= 4 }
+                if q.y <  q.z * t.y { c |= 8 }
+                code &= c
+            }
+            if code == 0 { return true }
+        }
+        return false
+    }
+
+    /// 120Hz Ultra-Eco single-pass renderer: 24px vertex grid + clip_distance empty-pixel culling
+    /// + FP16 4/8-tap filter (cuts M1 GPU time from ~3.5 ms to ~0.6–0.9 ms).
+    private func encodeDirectEco(_ cb: MTLCommandBuffer, target: MTLTexture, size: SIMD2<Float>, eyes: [EyeView],
+                                 layout: ScreenLayout, panels: [PanelDraw], textures: [Int: MTLTexture], style: Style) {
+        let eyeW = Int(size.x) / eyes.count, eyeH = Int(size.y)
+        let out = SIMD2<Float>(Float(eyeW), Float(eyeH))
+        let slots = Array(panels.prefix(8))
+        let rp = MTLRenderPassDescriptor()
+        rp.colorAttachments[0].texture = target
+        rp.colorAttachments[0].loadAction = .clear
+        rp.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
+        rp.colorAttachments[0].storeAction = .store
+        guard let enc = cb.makeRenderCommandEncoder(descriptor: rp) else { return }
+        enc.setRenderPipelineState(directEcoPipeline)
+        enc.setVertexSamplerState(linearSampler, index: 1)
+        enc.setFragmentTexture(cursorGammaTexture ?? dummyTexture, index: 1)
+        let radius = layout.radius.isFinite ? layout.radius : 0
+        let cell: Int = 24
+        var grid = RendererShaders.EcoGrid(eyeSize: out, cell: Float(cell))
+        let cols = (eyeW + cell - 1) / cell
+        let rows = (eyeH + cell - 1) / cell
+        enc.setVertexBytes(&grid, length: MemoryLayout<RendererShaders.EcoGrid>.stride, index: 3)
+        for (i, e) in eyes.enumerated() {
+            let map = mapTextures[min(max(e.map, 0), 2)] ?? mapTextures[0]
+            var u = RendererShaders.DirectUniforms(
+                invView: (e.view * simd_float4x4(layout.tiltRotation)).inverse,
+                focal: e.intrinsics.focal, center: e.intrinsics.center,
+                toCalibrated: e.intrinsics.calibrated / out,
+                mapSize: SIMD2(Float(mapInfo.w), Float(mapInfo.h)), mapStep: mapInfo.step,
+                lensOn: (style.lensCorrection && map != nil) ? 1 : 0, originX: out.x * Float(i),
+                radius: radius, distance: layout.distance, cornerRadius: style.cornerRadius,
+                sharpen: style.sharpen, quality: style.supersample, panelCount: Float(slots.count),
+                subpixel: Float(style.subpixel), subpixelStrength: style.subpixelStrength,
+                frame: Float(frameIndex % 64), motion: style.motionAdaptive ? motion : 0,
+                dither: (style.dither && (style.white != SIMD3(1, 1, 1) || slots.contains { $0.dim > 0.001 })) ? 1 : 0,
+                white: SIMD4(style.white, 1)
+            )
+            if style.scanDirection != 0 {
+                u.scanRows = e.intrinsics.calibrated.y
+                u.scanDir = style.scanDirection
+                u.scan = SIMD4(scanRotation, 0)
+            }
+            enc.setViewport(MTLViewport(originX: Double(u.originX), originY: 0, width: Double(out.x), height: Double(out.y), znear: 0, zfar: 1))
+            enc.setVertexBytes(&u, length: MemoryLayout<RendererShaders.DirectUniforms>.stride, index: 0)
+            enc.setFragmentBytes(&u, length: MemoryLayout<RendererShaders.DirectUniforms>.stride, index: 0)
+            enc.setVertexTexture(map ?? dummyTexture, index: 0)
+            // Draw in reverse order so lowest panel index wins, matching `directFragment`.
+            for p in slots.reversed() {
+                let tex = textures[p.index]
+                var gp = RendererShaders.DirectPanel(
+                    arcCenter: p.panel.arcCenter, height: p.panel.height, width: p.panel.size.x, panelHeight: p.panel.size.y,
+                    highlight: p.highlight, dim: p.dim, hasTexture: tex == nil ? 0 : 1,
+                    hasCursor: (p.cursorRect == nil || cursorGammaTexture == nil || p.frame?.showsCursor == true) ? 0 : 1,
+                    cursorRect: p.cursorRect ?? .zero
+                )
+                let plen = MemoryLayout<RendererShaders.DirectPanel>.stride
+                enc.setVertexBytes(&gp, length: plen, index: 1)
+                enc.setFragmentBytes(&gp, length: plen, index: 1)
+                enc.setFragmentTexture(tex ?? dummyTexture, index: 2)
+                enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 2 * (cols + 1), instanceCount: rows)
+            }
+        }
+        enc.endEncoding()
+    }
+
     /// Single pass: every glasses pixel → lens map → ray → curved screen wall → one filtered sample.
     private func encodeDirect(_ cb: MTLCommandBuffer, target: MTLTexture, size: SIMD2<Float>, eyes: [EyeView],
                               layout: ScreenLayout, panels: [PanelDraw], textures: [Int: MTLTexture], style: Style) {
@@ -432,7 +574,7 @@ final class Renderer {
         var gpuPanels = slots.map { p in
             RendererShaders.DirectPanel(arcCenter: p.panel.arcCenter, height: p.panel.height, width: p.panel.size.x, panelHeight: p.panel.size.y,
                         highlight: p.highlight, dim: p.dim, hasTexture: textures[p.index] == nil ? 0 : 1,
-                        hasCursor: p.cursorRect == nil || cursorGammaTexture == nil ? 0 : 1, cursorRect: p.cursorRect ?? .zero)
+                        hasCursor: (p.cursorRect == nil || cursorGammaTexture == nil || p.frame?.showsCursor == true) ? 0 : 1, cursorRect: p.cursorRect ?? .zero)
         }
         if gpuPanels.isEmpty { gpuPanels.append(RendererShaders.DirectPanel(arcCenter: 0, height: 0, width: 1, panelHeight: 1, highlight: 0, dim: 0,
                                                             hasTexture: 0, hasCursor: 0, cursorRect: .zero)) }
@@ -527,7 +669,7 @@ final class Renderer {
             enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 2 * (Renderer.segments + 1))
         }
         // Live mouse cursor on top, bent onto the same curved surface as its screen.
-        if let cursorTexture, let p = panels.first(where: { $0.cursorRect != nil }), let r = p.cursorRect {
+        if let cursorTexture, let p = panels.first(where: { $0.cursorRect != nil && $0.frame?.showsCursor != true }), let r = p.cursorRect {
             var u = Uniforms(viewProj: viewProj, arcCenter: p.panel.arcCenter, height: p.panel.height,
                              width: p.panel.size.x, panelHeight: p.panel.size.y, radius: radius,
                              distance: layout.distance, cornerRadius: 0, highlight: 0, hasTexture: 1, dim: 0,

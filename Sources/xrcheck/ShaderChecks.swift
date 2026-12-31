@@ -17,7 +17,7 @@ func shaderChecks() {
     do { lib = try device.makeLibrary(source: RendererShaders.source, options: nil) } catch {
         check(false, "shaders compile: \(error)"); return
     }
-    let names = ["panelVertex", "panelFragment", "warpVertex", "warpFragment", "directFragment"]
+    let names = ["panelVertex", "panelFragment", "warpVertex", "warpFragment", "directFragment", "directEcoVertex", "directEcoFragment"]
     check(names.allSatisfy { lib.makeFunction(name: $0) != nil }, "shaders compile and every entry point exists")
     let pd = MTLRenderPipelineDescriptor()
     pd.vertexFunction = lib.makeFunction(name: "warpVertex")
@@ -238,4 +238,67 @@ func shaderChecks() {
     let neutral = render(Scene(layout: layout, yaw: 0.1, pitch: 0.05), screens: bigScreens) { $0.dither = 0 }
     let blueDrop = zip(neutral, warm).map { $0.z - $1.z }.reduce(0, +), redDrop = zip(neutral, warm).map { $0.x - $1.x }.reduce(0, +)
     check(blueDrop > 0 && abs(redDrop) < blueDrop * 0.05, "warmth lowers blue, not red")
+
+    print("renderer shader: 120Hz Eco vertex-grid + clip_distance culling")
+    do {
+        let epd = MTLRenderPipelineDescriptor()
+        epd.vertexFunction = lib.makeFunction(name: "directEcoVertex")
+        epd.fragmentFunction = lib.makeFunction(name: "directEcoFragment")
+        epd.colorAttachments[0].pixelFormat = .rgba32Float
+        guard let ecoPipe = try? device.makeRenderPipelineState(descriptor: epd) else {
+            check(false, "directEco pipeline builds"); return
+        }
+        func renderEco(_ scene: Scene, screens: [MTLTexture], lens: Bool = false,
+                       configure: (inout RendererShaders.DirectUniforms) -> Void = { _ in }) -> [SIMD4<Float>] {
+            let panels = Array(scene.layout.panels.prefix(8))
+            let head = SpatialMath.orientation(yaw: scene.yaw, pitch: scene.pitch)
+            let view = simd_float4x4(head.inverse) * SpatialMath.translation(-scene.eye) * simd_float4x4(scene.layout.tiltRotation)
+            let radius = scene.layout.radius.isFinite ? scene.layout.radius : 0
+            var u = RendererShaders.DirectUniforms(
+                invView: view.inverse, focal: SIMD2(2697, 2711), center: SIMD2(960, 547),
+                toCalibrated: cal / SIMD2(Float(outW), Float(outH)), mapSize: SIMD2(Float(mw), Float(mh)), mapStep: step,
+                lensOn: lens ? 1 : 0, originX: 0, radius: radius, distance: scene.layout.distance, cornerRadius: 0.018,
+                sharpen: 0.2, quality: 1, panelCount: Float(panels.count), subpixel: 0, dither: 0)
+            configure(&u)
+            var grid = RendererShaders.EcoGrid(eyeSize: SIMD2(Float(outW), Float(outH)), cell: 24)
+            let cols = (outW + 23) / 24, rows = (outH + 23) / 24
+            let rp = MTLRenderPassDescriptor()
+            rp.colorAttachments[0].texture = out; rp.colorAttachments[0].loadAction = .clear
+            rp.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
+            rp.colorAttachments[0].storeAction = .store
+            let cb = queue.makeCommandBuffer()!, enc = cb.makeRenderCommandEncoder(descriptor: rp)!
+            enc.setRenderPipelineState(ecoPipe)
+            enc.setVertexSamplerState(lin, index: 1)
+            enc.setVertexBytes(&u, length: MemoryLayout<RendererShaders.DirectUniforms>.stride, index: 0)
+            enc.setFragmentBytes(&u, length: MemoryLayout<RendererShaders.DirectUniforms>.stride, index: 0)
+            enc.setVertexBytes(&grid, length: MemoryLayout<RendererShaders.EcoGrid>.stride, index: 3)
+            enc.setVertexTexture(map, index: 0)
+            enc.setFragmentTexture(cursor, index: 1)
+            for p in panels.reversed() {
+                var gp = RendererShaders.DirectPanel(arcCenter: p.arcCenter, height: p.height, width: p.size.x, panelHeight: p.size.y,
+                                                     highlight: p.index == 0 ? 0.9 : 0, dim: p.index == 2 ? 0.5 : 0, hasTexture: 1,
+                                                     hasCursor: 0, cursorRect: .zero)
+                let plen = MemoryLayout<RendererShaders.DirectPanel>.stride
+                enc.setVertexBytes(&gp, length: plen, index: 1); enc.setFragmentBytes(&gp, length: plen, index: 1)
+                enc.setFragmentTexture(screens[p.index % screens.count], index: 2)
+                enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 2 * (cols + 1), instanceCount: rows)
+            }
+            enc.endEncoding(); cb.commit(); cb.waitUntilCompleted()
+            var px = [SIMD4<Float>](repeating: .zero, count: outW * outH)
+            out.getBytes(&px, bytesPerRow: outW * 16, from: MTLRegionMake2D(0, 0, outW, outH), mipmapLevel: 0)
+            return px
+        }
+        let ecoLayout = ScreenLayout(count: 3, rows: 1, widthDegrees: 33, aspect: 16.0 / 9, gapDegrees: 1.5, curve: 0.55)
+        var ecoGeomOK = true
+        for p in ecoLayout.panels {
+            let px = renderEco(Scene(layout: ecoLayout, yaw: p.yaw, pitch: p.pitch + SpatialMath.radians(4)), screens: bigScreens, lens: true)
+            if screenAt(px, x: cx, y: cy) != p.index { ecoGeomOK = false }
+            if px.contains(where: { !($0.x.isFinite && $0.y.isFinite && $0.z.isFinite) || $0.x < 0 || $0.x > 1.001 }) { ecoGeomOK = false }
+        }
+        check(ecoGeomOK, "directEcoVertex+Fragment hits every screen accurately with lens on, all pixels finite")
+        let ecoAway = renderEco(Scene(layout: ecoLayout, yaw: .pi), screens: bigScreens, lens: true)
+        check(ecoAway.allSatisfy { $0.x == 0 && $0.y == 0 && $0.z == 0 }, "directEco looking straight away (180°): zero background leaks")
+        let ecoUp = renderEco(Scene(layout: ecoLayout, pitch: SpatialMath.radians(85)), screens: bigScreens, lens: true)
+        check(ecoUp.allSatisfy { $0.x == 0 && $0.y == 0 && $0.z == 0 }, "directEco looking straight up (85°): zero background leaks")
+    }
 }

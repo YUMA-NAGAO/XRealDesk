@@ -46,7 +46,7 @@ func wobble(csv: String, calibrationPath: String) {
         var inj05: [Float] = [], inj02: [Float] = []
         var gyroOnly = simd_quatf(ix: 0, iy: 0, iz: 0, r: 1), windowStart = 0.0
         var gyroOnly2 = simd_quatf(ix: 0, iy: 0, iz: 0, r: 1), windowStart2 = 0.0
-        var tiltTrace: [Float] = []   // pitch/roll relative to the gyro-only path, per 10 ms
+        let tiltTrace: [Float] = []   // pitch/roll relative to the gyro-only path, per 10 ms
         var still: [Float] = [], slow: [Float] = [], fast: [Float] = []   // 0.2 s windows by head speed
         var turned: Float = 0
         var apart: [Float] = []   // presented vs estimate

@@ -246,6 +246,7 @@ enum Shortcuts {
     static let all: [(String, String)] = [
         ("⌃⌥X", "Open the control panel"),
         ("⌃⌥R", "Recenter the screens in front of you"),
+        ("⌃⌥1 – 3", "Go straight to screen 1, 2 or 3"),
         ("⌃⌥← / →", "Bring the previous / next screen in front of you"),
         ("⌃⌥F", "Cycle mode: anchored, smart, follow, locked"),
         ("⌃⌥= / -", "Bigger / smaller screens"),

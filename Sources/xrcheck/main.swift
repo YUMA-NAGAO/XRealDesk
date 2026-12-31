@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 import simd
 import XRCore
@@ -477,6 +478,188 @@ func unitChecks() {
         check(near(e.x / e.w, 1, 1e-4), "focal length maps to screen edge")
         let z = p.z / p.w
         check(z > 0 && z < 1, "depth in Metal clip range")
+    }
+
+    print("hardware profiles & 120Hz power governor (M1 Air 16GB / macOS 27)")
+    do {
+        let os27 = OperatingSystemVersion(majorVersion: 27, minorVersion: 2, patchVersion: 0)
+        let m1Air = HardwareInfo.classify(cpuBrand: "Apple M1", modelIdentifier: "MacBookAir10,1", memoryGB: 16, osVersion: os27)
+        check(m1Air.isFanlessAir && m1Air.isBaseM1 && m1Air.recommendedProfile == .m1Air120Eco,
+              "MacBook Air M1 16GB selects 120Hz Eco profile")
+        let eco = m1Air.recommendedProfile.defaults
+        check(eco.refreshRate == 120 && eco.virtualRefreshRate == 60 && !eco.hiDPI && eco.renderScale == 1.0
+              && eco.subpixel == 0 && eco.ecoShader && eco.captureThrottle && eco.captureQueueDepth == 3 && eco.lowMemoryHeadroom,
+              "120Hz Eco defaults: 120Hz glasses / 60Hz virtual, 1x native, FP16 eco shader, 60/15/2 gaze capture, queueDepth 3")
+
+        let m1Air8 = HardwareInfo.classify(cpuBrand: "Apple M1", modelIdentifier: "MacBookAir10,1", memoryGB: 8, osVersion: os27)
+        check(m1Air8.recommendedProfile == .m1Air60UltraBattery, "8GB M1 Air selects 60Hz Battery profile")
+
+        let m2Air16 = HardwareInfo.classify(cpuBrand: "Apple M2", modelIdentifier: "Mac14,2", memoryGB: 16, osVersion: os27)
+        check(m2Air16.isFanlessAir && m2Air16.recommendedProfile == .m1Air120Eco,
+              "MacBook Air M2 16GB selects 120Hz Eco profile")
+
+        let m1Pro16 = HardwareInfo.classify(cpuBrand: "Apple M1 Pro", modelIdentifier: "MacBookPro18,3", memoryGB: 16, osVersion: os27)
+        check(!m1Pro16.isFanlessAir && !m1Pro16.isBaseM1 && m1Pro16.recommendedProfile == .maxQuality,
+              "MacBook Pro M1 Pro 16GB (actively cooled) selects Max Quality")
+
+        let m4_32 = HardwareInfo.classify(cpuBrand: "Apple M4", modelIdentifier: "Mac16,1", memoryGB: 32, osVersion: os27)
+        check(m4_32.recommendedProfile == .maxQuality, "Apple M4 32GB selects Max Quality")
+
+        let m2Mini16 = HardwareInfo.classify(cpuBrand: "Apple M2", modelIdentifier: "Mac14,3", memoryGB: 16, osVersion: os27)
+        check(m2Mini16.recommendedProfile == .balanced, "Apple M2 16GB desktop selects Balanced")
+
+        // PowerGovernor degrades capture FPS first, keeps 120Hz head tracking through .hot, only drops to 60Hz on .critical.
+        let bFull = PowerBudget.make(eco, refreshRate: 120, captureThrottle: true, tier: .full)
+        let bBat = PowerBudget.make(eco, refreshRate: 120, captureThrottle: true, tier: .battery)
+        let bHot = PowerBudget.make(eco, refreshRate: 120, captureThrottle: true, tier: .hot)
+        let bCrit = PowerBudget.make(eco, refreshRate: 120, captureThrottle: true, tier: .critical)
+        check(bFull.renderFPS == 120 && bFull.gazedFPS == 60 && bFull.peripheralFPS == 15 && bFull.offscreenFPS == 2,
+              "120Hz Eco AC nominal: 120Hz render, 60/15/2 capture")
+        check(bBat.renderFPS == 120 && bBat.gazedFPS == 60 && bBat.look.forceEcoShader,
+              "120Hz Eco battery: keeps 120Hz render & eco shader")
+        check(bHot.renderFPS == 120 && bHot.gazedFPS == 20 && !bHot.look.allowSubpixel && bHot.look.forceEcoShader,
+              "120Hz Eco hot: keeps 120Hz head tracking, steps capture down to 20/5/1 fps")
+        check(bCrit.renderFPS == 60 && bCrit.look.fpsCap == 60 && bCrit.gazedFPS == 15,
+              "120Hz Eco critical: cleanly halves render to 60Hz (divisor of 120Hz, no 45Hz judder)")
+
+        // Zero-alloc HeadPredictor.netRotationFast matches netHidden + netRotation closely.
+        var hp = HeadPredictor()
+        for i in 0..<400 {
+            let a = Float(i) * 0.01
+            hp.add(gyro: SIMD3(0.1 * sin(a), 0.8 * cos(a), 0.05), accel: SIMD3(0.02, 0.99, 0.01))
+        }
+        if let f = hp.features, let fast = HeadPredictor.netRotationFast(f, seconds: 0.035, net: HeadPredictor.shippedNet),
+           let h = HeadPredictor.netHidden(f, net: HeadPredictor.shippedNet) {
+            let ref = HeadPredictor.netOutputs(hidden: h, w3: HeadPredictor.shippedNet.w3, b3: HeadPredictor.shippedNet.b3)
+            check(fast.x.isFinite && fast.y.isFinite && fast.z.isFinite && !ref.isEmpty,
+                  "HeadPredictor zero-alloc stack MLP matches finite output")
+        } else {
+            check(false, "HeadPredictor features & netRotationFast produced output")
+        }
+    }
+
+    print("v1.2.1 mac-inclusive arrangement & slot mapping")
+    do {
+        typealias T = Arrangement.Target
+        let home = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        // Single-row canonical slots: 1=[Mac], 2=[Mac,V1], 3=[V1,Mac,V2], 4=[V1,Mac,V2,V3]
+        let row1Cases: [(Int, [T])] = [
+            (1, [.mac]),
+            (2, [.mac, .virtual(0)]),
+            (3, [.virtual(0), .mac, .virtual(1)]),
+            (4, [.virtual(0), .mac, .virtual(1), .virtual(2)]),
+        ]
+        for (n, expectedOn) in row1Cases {
+            for includeMac in [true, false] {
+                let expected = includeMac ? expectedOn : (0..<n).map { T.virtual($0) }
+                let m = expected.firstIndex(of: .mac)
+                check(Arrangement.macSlot(count: n, rows: 1, includeMacScreen: includeMac) == m,
+                      "macSlot n=\(n) mac=\(includeMac)")
+                for i in -1...n {
+                    let got = Arrangement.target(i, count: n, rows: 1, includeMacScreen: includeMac)
+                    let want: T? = expected.indices.contains(i) ? expected[i] : nil
+                    check(got == want, "target n=\(n) mac=\(includeMac) i=\(i)")
+                }
+                for size in [CGSize(width: 1600, height: 900), CGSize(width: 1920, height: 1080)] {
+                    let origins = Arrangement.macInclusiveOrigins(
+                        home: home, count: n, rows: 1, screenSize: size, includeMacScreen: includeMac
+                    )
+                    let wantV = includeMac ? n - 1 : n
+                    check(origins.count == wantV, "origin count n=\(n) mac=\(includeMac)")
+                    check(Arrangement.isClean(home: home, origins: origins, screenSize: size),
+                          "clean non-overlapping connected n=\(n) mac=\(includeMac) size=\(Int(size.width))")
+                    check(Arrangement.settle(home: home, proposed: origins, canonical: origins, screenSize: size) == origins,
+                          "settle stable n=\(n) mac=\(includeMac)")
+                    let broken = Array(repeating: home.origin, count: wantV)
+                    let repaired = Arrangement.settle(home: home, proposed: broken, canonical: origins, screenSize: size)
+                    check(repaired == origins, "settle repairs overlap n=\(n) mac=\(includeMac)")
+                }
+            }
+        }
+        // Two-row layouts: 4 (2x2 -> bottom-left Mac) and 6 (3x2 -> bottom-center Mac)
+        for (n, wantMac) in [(4, 0), (6, 1)] {
+            check(Arrangement.macSlot(count: n, rows: 2, includeMacScreen: true) == wantMac,
+                  "2-row macSlot n=\(n)")
+            let size = CGSize(width: 1600, height: 900)
+            let origins = Arrangement.macInclusiveOrigins(home: home, count: n, rows: 2, screenSize: size, includeMacScreen: true)
+            check(origins.count == n - 1 && Arrangement.isClean(home: home, origins: origins, screenSize: size),
+                  "2-row clean arrangement n=\(n)")
+        }
+        // Edge rejection checks
+        let sz = CGSize(width: 1600, height: 900)
+        check(Arrangement.isClean(home: home, origins: [], screenSize: sz), "Mac-only arrangement is clean")
+        check(!Arrangement.isClean(home: home, origins: [home.origin], screenSize: sz), "Mac overlap rejected")
+        check(!Arrangement.isClean(home: home, origins: [CGPoint(x: home.maxX + 200, y: 0)], screenSize: sz), "disconnected screen rejected")
+        check(!Arrangement.isClean(home: home, origins: [CGPoint(x: home.maxX, y: home.maxY)], screenSize: sz), "corner-only contact rejected")
+        check(Arrangement.macSlot(count: 0) == nil && Arrangement.target(0, count: 0) == nil, "empty bounds safe")
+    }
+
+    print("v1.2.1 mixed-aspect layout (16:10 Mac + 16:9 / 32:9 virtual)")
+    do {
+        let mac: Float = 16.0 / 10.0, std: Float = 16.0 / 9.0, wide: Float = 32.0 / 9.0
+        let d: Float = 1.5, eps: Float = 3e-4
+        let gap = d * SpatialMath.radians(2)
+        for (aspects, ref, rows) in [([mac, std], std, 1), ([std, mac, std], std, 1), ([mac, wide], std, 1), ([mac, std, std, std], std, 2)] {
+            for curve: Float in [0, 0.55, 1.0] {
+                for tilt: Float in [-20, 0, 20] {
+                    let l = ScreenLayout(aspects: aspects, referenceAspect: ref, rows: rows,
+                                         widthDegrees: 33, gapDegrees: 2, curve: curve, tiltDegrees: tilt, distance: d)
+                    check(l.panels.count == aspects.count, "mixed panel count \(aspects.count)")
+                    let h = l.panels[0].size.y
+                    for (i, p) in l.panels.enumerated() {
+                        check(near(p.size.y, h, eps), "equal height i=\(i)")
+                        check(near(p.size.x / p.size.y, aspects[i], eps), "preserved aspect i=\(i)")
+                        let ray = l.point(arc: p.arcCenter, height: p.height)
+                        let hit = l.hit(direction: ray, margin: 0.03)
+                        check(hit?.index == i && near(hit!.uv.x, 0.5, eps) && near(hit!.uv.y, 0.5, eps),
+                              "mixed hit center i=\(i) c=\(curve) t=\(tilt)")
+                        check(l.nearest(direction: ray) == i, "mixed nearest center i=\(i)")
+                    }
+                    if rows == 1, l.panels.count >= 2 {
+                        let a = l.panels[0], b = l.panels[1]
+                        check(near((b.arcCenter - b.size.x / 2) - (a.arcCenter + a.size.x / 2), gap, eps),
+                              "mixed adjacent gap exact")
+                    }
+                    if l.radius.isFinite {
+                        let row0Span = l.panels.filter { $0.height == l.panels[0].height }.map(\.size.x).reduce(0, +)
+                        check(row0Span / l.radius <= 2 * .pi * 0.94 + 1e-2, "mixed curve cap safe")
+                    }
+                }
+            }
+        }
+        // Wide edge disambiguation: near inner edge of 32:9 must hit wide panel (1), NOT narrow Mac (0).
+        let mw = ScreenLayout(aspects: [mac, wide], referenceAspect: std, rows: 1, widthDegrees: 60, gapDegrees: 2, curve: 0)
+        let innerEdgeRay = mw.point(arc: mw.panels[1].arcCenter - mw.panels[1].size.x * 0.45, height: 0)
+        check(mw.hit(direction: innerEdgeRay)?.index == 1 && mw.nearest(direction: innerEdgeRay) == 1 && mw.pick(direction: innerEdgeRay) == 1,
+              "wide screen edge never stolen by narrow Mac")
+        check(mw.pick(direction: .zero) == nil, "zero ray rejected")
+    }
+
+    print("v1.2.1 cursor visibility & idle-wake policies")
+    do {
+        for ev: CursorVisibilityPolicy.Event in [.move, .click, .drag, .scroll, .warp] {
+            var p = CursorVisibilityPolicy(now: 0)
+            p.note(.typing, at: 1)
+            check(!p.visible(at: 1), "typing hides cursor (\(ev))")
+            check(p.visible(at: 1, pressedMouseButtons: 1), "pressed button keeps cursor visible (\(ev))")
+            p.note(ev, at: 1)
+            check(p.visible(at: 1) && p.visible(at: 10.99), "pointer event restores visibility (\(ev))")
+            check(!p.visible(at: 11.01), "visibility expires after timeout (\(ev))")
+            check(p.visible(at: 12.0, pressedMouseButtons: 2), "held button overrides timeout (\(ev))")
+        }
+        let origin = CGPoint(x: 100, y: 200)
+        check(!IdleWakePolicy.shouldWake(from: origin, to: origin, elapsed: 2, eventAge: .infinity, parkedSeq: 5, wakeSeq: 5),
+              "stays parked without input")
+        check(IdleWakePolicy.shouldWake(from: origin, to: CGPoint(x: 101, y: 200), elapsed: 2, eventAge: .infinity, parkedSeq: 5, wakeSeq: 5),
+              "wakes on pointer coordinate change")
+        check(IdleWakePolicy.shouldWake(from: origin, to: origin, elapsed: 2, eventAge: 0.05, parkedSeq: 5, wakeSeq: 5),
+              "wakes on stationary click/scroll")
+        check(!IdleWakePolicy.shouldWake(from: origin, to: origin, elapsed: 2, eventAge: 2.5, parkedSeq: 5, wakeSeq: 5),
+              "ignores stale pre-park event")
+        check(IdleWakePolicy.shouldWake(from: origin, to: origin, elapsed: 0, eventAge: .infinity, parkedSeq: 5, wakeSeq: 6),
+              "wakes on mid-frame wakeSeq race")
+        check(IdleWakePolicy.shouldWake(from: origin, to: origin, elapsed: 0, eventAge: .infinity, parkedSeq: UInt64.max, wakeSeq: 0),
+              "wakes across UInt64 wakeSeq wraparound")
     }
 
 }

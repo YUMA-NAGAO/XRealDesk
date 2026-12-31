@@ -133,6 +133,8 @@ public final class GlassesHIDService: @unchecked Sendable {
     public var onButton: (@Sendable (UInt8, UInt8, UInt8) -> Void)?
     /// Wear sensor: glasses put on (true) / taken off (false), main queue.
     public var onWornChange: (@Sendable (Bool) -> Void)?
+    /// Called on the HID thread right after a new sample is published (for waking a paused compositor).
+    public var onMotionWake: (@Sendable (simd_quatf, Float) -> Void)?
     public var logger: (@Sendable (String) -> Void)?
 
     public init(cacheDirectory: URL?, biasStore: GlassesBiasStore? = nil) {
@@ -144,7 +146,7 @@ public final class GlassesHIDService: @unchecked Sendable {
         guard thread == nil else { return }
         let t = Thread { [weak self] in self?.threadMain() }
         t.name = "XRealDesk.HID"
-        t.qualityOfService = .userInteractive
+        t.qualityOfService = .userInitiated
         thread = t
         t.start()
     }
@@ -165,7 +167,6 @@ public final class GlassesHIDService: @unchecked Sendable {
         set { learnedLock.withLock { $0 = newValue } }
     }
     private let learnedLock = OSAllocatedUnfairLock<HeadPredictor.Model?>(initialState: .hybrid)
-    private var headPredictor = HeadPredictor()
 
     private var steadyApplied = true
 
@@ -196,7 +197,23 @@ public final class GlassesHIDService: @unchecked Sendable {
         }
     }
 
-    public var pose: Pose? { poseLock.withLock { $0 } }
+    /// Latest head pose with lazy feature & recent-rotation evaluation (computed on read at <=120 Hz
+    /// instead of on every 1 kHz USB HID interrupt — cuts feature work by 8x–100x).
+    public var pose: Pose? {
+        let model = learnedLock.withLock { $0 }
+        let steady = steadyLock.withLock { $0 }
+        return live.withLock { s in
+            guard s.valid else { return nil }
+            var p = Pose(orientation: s.q, angularVelocity: s.omega, hostTime: s.t,
+                         isStill: s.still, warmedUp: s.warm,
+                         recentRotation: s.recent(), angularAcceleration: s.alpha)
+            p.smoothStops = steady
+            p.learned = model != nil
+            p.learnedModel = model ?? .blended
+            p.features = model == nil ? nil : s.predictor.features
+            return p
+        }
+    }
     public var state: State { stateLock.withLock { $0 } }
     public var calibration: GlassesCalibration { calLock.withLock { $0 } }
 
@@ -205,13 +222,37 @@ public final class GlassesHIDService: @unchecked Sendable {
 
     // MARK: Internals
 
+    private struct LivePoseState: Sendable {
+        var valid = false
+        var still = false
+        var warm = false
+        var q = simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
+        var t: TimeInterval = 0
+        var omega = SIMD3<Float>.zero
+        var alpha = SIMD3<Float>.zero
+        var predictor = HeadPredictor()
+        var hi = 0
+        var history = [(t: TimeInterval, q: simd_quatf)](
+            repeating: (0, simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)), count: 64)
+
+        func recent() -> Float {
+            for k in 1..<64 {
+                let h = history[(hi &- 1 &- k) & 63]
+                if h.t > 0 && t - h.t >= Pose.recentWindow {
+                    return Pose.rotationAngle(h.q.inverse * q)
+                }
+            }
+            return .greatestFiniteMagnitude
+        }
+    }
+
     private let cacheDirectory: URL?
     private weak var biasStore: GlassesBiasStore?
     private var thread: Thread?
     private var runLoop: CFRunLoop?
     private var manager: IOHIDManager?
 
-    private let poseLock = OSAllocatedUnfairLock<Pose?>(initialState: nil)
+    private let live = OSAllocatedUnfairLock(initialState: LivePoseState())
     private let stateLock = OSAllocatedUnfairLock<State>(initialState: .searching)
     private let calLock = OSAllocatedUnfairLock<GlassesCalibration>(initialState: GlassesCalibration())
     private let rateLock = OSAllocatedUnfairLock<Double>(initialState: 0)
@@ -243,9 +284,7 @@ public final class GlassesHIDService: @unchecked Sendable {
     private var lastBiasSave: TimeInterval = 0
     private var predictionOmega = SIMD3<Float>(repeating: 0)
     private var accelFast = SIMD3<Float>(repeating: 0), accelSlow = SIMD3<Float>(repeating: 0)
-    /// Recent orientations (1 per sample, ~64 ms) for the prediction cap.
-    private var history = [(t: TimeInterval, q: simd_quatf)](repeating: (0, simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)), count: 64)
-    private var historyIndex = 0
+    private var lowQoS = false
     private var healthWindowStart: TimeInterval = 0
     private var healthSamples = 0
     private var healthSteadySamples = 0
@@ -273,10 +312,11 @@ public final class GlassesHIDService: @unchecked Sendable {
         IOHIDManagerOpen(m, IOOptionBits(kIOHIDOptionsTypeNone))
         manager = m
 
-        // Watchdog: restart a stalled stream, surface failures.
+        // Watchdog: restart a stalled stream, surface failures (tolerant timer for power coalescing).
         let timer = CFRunLoopTimerCreateWithHandler(kCFAllocatorDefault, CFAbsoluteTimeGetCurrent() + 1, 0.5, 0, 0) { [weak self] _ in
             self?.watchdog()
         }
+        CFRunLoopTimerSetTolerance(timer, 0.25)
         CFRunLoopAddTimer(CFRunLoopGetCurrent(), timer, .defaultMode)
 
         setState(.searching)
@@ -376,7 +416,8 @@ public final class GlassesHIDService: @unchecked Sendable {
         calLock.withLock { $0 = cal }
         log(String(format: "Calibration: %@ fov %.1f°×%.1f°", cal.isFactory ? "factory" : "defaults", cal.fovDegrees.x, cal.fovDegrees.y))
 
-        filter.reset(); headPredictor.reset()
+        filter.reset()
+        live.withLock { $0.predictor.reset() }
         if let b = biasStore?.loadBias(serial: serial) { filter.seedBias(b) }
         lastDeviceTimestamp = 0; clockOffset = nil
         streaming = false
@@ -411,7 +452,7 @@ public final class GlassesHIDService: @unchecked Sendable {
         }
         let hadDevice = imu != nil
         imu = nil; mcu = nil; model = nil; streaming = false
-        poseLock.withLock { $0 = nil }
+        live.withLock { $0 = LivePoseState() }
         rateLock.withLock { $0 = 0 }
         if hadDevice {
             log("Glasses disconnected")
@@ -447,8 +488,14 @@ public final class GlassesHIDService: @unchecked Sendable {
     private var recordUntil: TimeInterval = 0
     private var recordBuffer = ""
 
+    private func applyQoS(still: Bool) {
+        guard still != lowQoS else { return }
+        lowQoS = still
+        pthread_set_qos_class_self_np(still ? QOS_CLASS_UTILITY : QOS_CLASS_USER_INITIATED, 0)
+    }
+
     private func ingest(_ s: XRealProtocol.RawIMUSample) {
-        let now = ProcessInfo.processInfo.systemUptime
+        let now = Double(clock_gettime_nsec_np(CLOCK_UPTIME_RAW)) * 1e-9
         if let h = recordHandle {
             recordBuffer += "\(s.timestampNs),\(s.gyro.x),\(s.gyro.y),\(s.gyro.z),\(s.accel.x),\(s.accel.y),\(s.accel.z)\n"
             if recordBuffer.utf8.count > 64_000 || now > recordUntil {
@@ -488,36 +535,29 @@ public final class GlassesHIDService: @unchecked Sendable {
         let (g, a) = cal.correct(s)
         filter.update(gyro: g, accel: a, dt: dt)
         guard filter.initialized else { return }
-        headPredictor.add(gyro: filter.angularVelocity, accel: a)
 
         // Smoothed rate for prediction (~8 ms): removes per-sample gyro noise and single-jolt
         // spikes; tuned on recorded head motion.
         let predAlpha = min(1, dt / 0.008)
-        predictionOmega += (filter.angularVelocity - predictionOmega) * predAlpha
+        let omega = filter.angularVelocity
+        predictionOmega += (omega - predictionOmega) * predAlpha
         let taus = Pose.accelerationTaus
-        accelFast += (filter.angularVelocity - accelFast) * min(1, dt / Float(taus.fast))
-        accelSlow += (filter.angularVelocity - accelSlow) * min(1, dt / Float(taus.slow))
-        history[historyIndex] = (sampleTime, filter.presented)
-        historyIndex = (historyIndex + 1) % history.count
-        var recent: Float = .greatestFiniteMagnitude
-        for k in 1..<history.count {   // newest sample at least `recentWindow` old
-            let h = history[(historyIndex - 1 - k + history.count * 2) % history.count]
-            if h.t > 0 && sampleTime - h.t >= Pose.recentWindow {
-                let d = h.q.inverse * filter.presented
-                recent = Pose.rotationAngle(d)
-                break
-            }
+        accelFast += (omega - accelFast) * min(1, dt / Float(taus.fast))
+        accelSlow += (omega - accelSlow) * min(1, dt / Float(taus.slow))
+        let q = filter.presented
+        let om = predictionOmega
+        let al = (accelFast - accelSlow) / Float(taus.slow - taus.fast)
+        let still = filter.isStill
+        let warm = filter.elapsed > 1.2
+        live.withLock { st in
+            st.predictor.add(gyro: omega, accel: a)
+            st.q = q; st.t = sampleTime; st.omega = om; st.alpha = al
+            st.still = still; st.warm = warm; st.valid = true
+            st.history[st.hi & 63] = (sampleTime, q)
+            st.hi &+= 1
         }
-        var pose = Pose(orientation: filter.presented, angularVelocity: predictionOmega,
-                        hostTime: sampleTime, isStill: filter.isStill, warmedUp: filter.elapsed > 1.2, recentRotation: recent,
-                        angularAcceleration: (accelFast - accelSlow) / Float(taus.slow - taus.fast))
-        pose.smoothStops = steady
-        let model = learnedLock.withLock { $0 }
-        pose.learned = model != nil
-        pose.learnedModel = model ?? .blended
-        pose.features = headPredictor.features
-        let latest = pose
-        poseLock.withLock { $0 = latest }
+        applyQoS(still: still)
+        if let wake = onMotionWake { wake(q, simd_length(om)) }
 
         // Tracking health, logged every 30 s: drift correction, steadiness, temperature.
         lastTemperature = s.temperatureC
@@ -595,7 +635,23 @@ public final class GlassesHIDService: @unchecked Sendable {
         guard let imu else { return nil }
         imuReplies.removeAll()
         let packet = XRealProtocol.imuCommand(msg, data: data, reportSize: imuReportSize)
-        guard IOHIDDeviceSetReport(imu, kIOHIDReportTypeOutput, 0, packet, packet.count) == kIOReturnSuccess else { return nil }
+        var status = IOHIDDeviceSetReport(imu, kIOHIDReportTypeOutput, 0, packet, packet.count)
+        if status != kIOReturnSuccess, imuReportSize > 64 {
+            // macOS 27 Air 2 Ultra quirk: MaxOutputReportSize=512 can fail with 0xE0005000; retry with 64-byte frame.
+            let shortPkt = XRealProtocol.imuCommand(msg, data: data, reportSize: 64)
+            let retry = IOHIDDeviceSetReport(imu, kIOHIDReportTypeOutput, 0, shortPkt, shortPkt.count)
+            if retry == kIOReturnSuccess {
+                log(String(format: "IMU SetReport 512B failed (0x%08x); 64B fallback succeeded", status))
+                imuReportSize = 64
+                status = retry
+            } else {
+                log(String(format: "IMU SetReport failed: %dB=0x%08x, 64B=0x%08x (msg 0x%02x)", packet.count, status, retry, msg.rawValue))
+                return nil
+            }
+        } else if status != kIOReturnSuccess {
+            log(String(format: "IMU SetReport failed: 0x%08x (size %d, msg 0x%02x)", status, packet.count, msg.rawValue))
+            return nil
+        }
         let end = Date().addingTimeInterval(timeout)
         while Date() < end {
             if let i = imuReplies.firstIndex(where: { XRealProtocol.parseIMUReply($0)?.msg == msg.rawValue }) {

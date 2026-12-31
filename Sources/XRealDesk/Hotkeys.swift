@@ -6,7 +6,17 @@ final class Hotkeys {
     enum Action: UInt32, CaseIterable {
         case recenter = 1, toggleMode, previousScreen, nextScreen, zoomIn, zoomOut, toggleGazeCursor,
              raise, lower, moreCurve, lessCurve, controlPanel, rollClockwise, rollCounterClockwise,
-             morePrediction, lessPrediction, cycleSubpixel, blindCompare
+             morePrediction, lessPrediction, cycleSubpixel, blindCompare,
+             selectScreen1, selectScreen2, selectScreen3
+
+        var screenIndex: Int? {
+            switch self {
+            case .selectScreen1: return 0
+            case .selectScreen2: return 1
+            case .selectScreen3: return 2
+            default: return nil
+            }
+        }
 
         var keyCode: Int {
             switch self {
@@ -28,6 +38,9 @@ final class Hotkeys {
             case .lessPrediction: return kVK_ANSI_Semicolon
             case .cycleSubpixel: return kVK_ANSI_T
             case .blindCompare: return kVK_ANSI_B
+            case .selectScreen1: return kVK_ANSI_1
+            case .selectScreen2: return kVK_ANSI_2
+            case .selectScreen3: return kVK_ANSI_3
             }
         }
 
@@ -51,6 +64,9 @@ final class Hotkeys {
             case .lessPrediction: return "⌃⌥;"
             case .cycleSubpixel: return "⌃⌥T"
             case .blindCompare: return "⌃⌥B"
+            case .selectScreen1: return "⌃⌥1"
+            case .selectScreen2: return "⌃⌥2"
+            case .selectScreen3: return "⌃⌥3"
             }
         }
     }

@@ -16,10 +16,10 @@ public enum Arrangement {
         let cells = ScreenLayout.grid(count: max(count, 0), rows: max(rows, 1))
         let w = screenSize.width, h = screenSize.height
         let rowCount = (cells.map(\.row).max() ?? 0) + 1
-        let gridH = CGFloat(rowCount) * h
         // Round the grid's corner once and step by whole screen sizes: rounding each row on its own
         // split rows by a point (macOS then treats them as separate and shoves displays around).
         let sw = w.rounded(), sh = h.rounded()
+        let gridH = CGFloat(rowCount) * sh
         let top: CGFloat
         switch placement {
         case .above, .custom: top = (home.minY - gridH).rounded()
@@ -53,6 +53,114 @@ public enum Arrangement {
                 return CGPoint(x: extraLeft.rounded() + CGFloat(extraSlot) * sw, y: extraTop.rounded())
             }
             return CGPoint(x: x, y: y)
+        }
+    }
+
+    public enum Target: Equatable, Sendable {
+        case mac
+        case virtual(Int)
+    }
+
+    /// Slot index of the Mac's built-in display in the glasses layout: bottom row, center-left.
+    /// Single row: 1→0 `[Mac]`, 2→0 `[Mac, V1]`, 3→1 `[V1, Mac, V2]`.
+    /// Two rows: 4→0 (`[Mac, V1]` bottom), 6→1 (`[V1, Mac, V2]` bottom).
+    public static func macSlot(count: Int, rows: Int = 1, includeMacScreen: Bool = true) -> Int? {
+        guard includeMacScreen, count > 0 else { return nil }
+        return ScreenLayout.grid(count: count, rows: max(rows, 1))
+            .firstIndex { $0.row == 0 && $0.col == ($0.colsInRow - 1) / 2 }
+    }
+
+    /// Maps a glasses slot index `0..<count` to `.mac` or `.virtual(virtualIndex)`.
+    public static func target(_ index: Int, count: Int, rows: Int = 1,
+                              includeMacScreen: Bool = true) -> Target? {
+        guard index >= 0, index < count else { return nil }
+        guard let m = macSlot(count: count, rows: rows, includeMacScreen: includeMacScreen) else {
+            return .virtual(index)
+        }
+        if index == m { return .mac }
+        return .virtual(index < m ? index : index - 1)
+    }
+
+    /// Top-left origins (CG global points, y down) for ONLY the virtual displays when the Mac's
+    /// physical screen sits at `home` and occupies `macSlot(count:rows:)`.
+    /// Never includes `home`'s own origin so the physical Mac display is never moved.
+    public static func macInclusiveOrigins(
+        home: CGRect, count: Int, rows: Int, screenSize: CGSize,
+        includeMacScreen: Bool = true,
+        placement: ScreenPlacement = .above,
+        customOffsets: [Int: CGPoint] = [:]
+    ) -> [CGPoint] {
+        guard let slot = macSlot(count: count, rows: rows, includeMacScreen: includeMacScreen) else {
+            return gridOrigins(home: home, count: count, rows: rows, screenSize: screenSize,
+                               placement: placement, customOffsets: customOffsets)
+        }
+        guard count > 1 else { return [] }
+        let cells = ScreenLayout.grid(count: count, rows: max(rows, 1))
+        let mac = cells[slot]
+        let sw = screenSize.width.rounded(), sh = screenSize.height.rounded()
+        let hasUpperRows = cells.contains { $0.row > 0 }
+        // Single row: vertically centered on Mac; multi-row: top-aligned with Mac so upper rows touch seamlessly.
+        let rowY = (hasUpperRows ? home.minY : home.midY - sh / 2).rounded()
+        let anchorX = mac.colsInRow == 2 ? home.maxX.rounded() - sw : (home.midX - sw / 2).rounded()
+        return cells.enumerated().compactMap { i, c -> CGPoint? in
+            guard i != slot else { return nil }
+            if c.row == 0 {
+                let x = c.col < mac.col
+                    ? home.minX.rounded() - CGFloat(mac.col - c.col) * sw
+                    : home.maxX.rounded() + CGFloat(c.col - mac.col - 1) * sw
+                return CGPoint(x: x, y: rowY)
+            }
+            let rowX = (anchorX + (CGFloat(mac.colsInRow - c.colsInRow) / 2 - CGFloat(mac.col)) * sw).rounded()
+            return CGPoint(x: rowX + CGFloat(c.col) * sw, y: rowY - CGFloat(c.row) * sh)
+        }
+    }
+
+    /// True when all virtual screens (plus `home`) have integer bounds, zero overlap (including
+    /// against `fixed` physical displays), and form a single edge-connected component from `home`.
+    public static func isClean(
+        home: CGRect, origins: [CGPoint], screenSize: CGSize, fixed: [CGRect] = []
+    ) -> Bool {
+        let sw = screenSize.width.rounded(), sh = screenSize.height.rounded()
+        guard sw > 0, sh > 0 else { return false }
+        let size = CGSize(width: sw, height: sh)
+        let rects = [home] + origins.map { CGRect(origin: $0, size: size) }
+        guard (rects + fixed).allSatisfy({
+            !$0.isEmpty && !$0.isInfinite &&
+            $0.minX.isFinite && $0.minY.isFinite &&
+            $0.maxX.isFinite && $0.maxY.isFinite &&
+            $0.integral == $0
+        }) else { return false }
+
+        var edges = [[Int]](repeating: [], count: rects.count)
+        for i in rects.indices {
+            let a = rects[i]
+            if i > 0, fixed.contains(where: { !a.intersection($0).isEmpty }) { return false }
+            for j in 0..<i {
+                let b = rects[j]
+                let dx = min(a.maxX, b.maxX) - max(a.minX, b.minX)
+                let dy = min(a.maxY, b.maxY) - max(a.minY, b.minY)
+                if dx > 0 && dy > 0 { return false }
+                if (dx == 0 && dy > 0) || (dy == 0 && dx > 0) {
+                    edges[i].append(j)
+                    edges[j].append(i)
+                }
+            }
+        }
+        var seen: Set<Int> = [0]
+        var stack = [0]
+        while let i = stack.popLast() {
+            for j in edges[i] where seen.insert(j).inserted { stack.append(j) }
+        }
+        return seen.count == rects.count
+    }
+
+    /// Keeps `proposed` if clean, otherwise repairs to `canonical`, or returns `nil` if blocked.
+    public static func settle(
+        home: CGRect, proposed: [CGPoint], canonical: [CGPoint],
+        screenSize: CGSize, fixed: [CGRect] = []
+    ) -> [CGPoint]? {
+        [proposed, canonical].first {
+            $0.count == canonical.count && isClean(home: home, origins: $0, screenSize: screenSize, fixed: fixed)
         }
     }
 }

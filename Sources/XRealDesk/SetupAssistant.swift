@@ -204,21 +204,64 @@ struct PermissionRows: View {
                 }
             }
             Divider()
-            CheckRow(app.accessibilityGranted ? .done : .optional,
-                     "Accessibility  ·  recommended",
-                     app.accessibilityGranted
-                        ? "Windows go back to their glasses screens, and typing goes to the screen you look at"
-                        : "Lets XRealDesk put windows back where they were and send typing to the screen you look at") {
-                if !app.accessibilityGranted {
-                    Button("Allow…") { app.requestAccessibilityPermission() }
-                }
-            }
+            AccessibilityPermissionRow(app: app)
         }
     }
 
     private var screenDetail: String {
         if app.needsRelaunchForPermission { return "Allowed. Restarting XRealDesk to finish…" }
         return app.permissionGranted ? "Your screens can be shown in the glasses" : "Needed to show your screens in the glasses"
+    }
+}
+
+/// Accessibility status row with post-upgrade / re-sign TCC drift detection and step-by-step repair UI.
+struct AccessibilityPermissionRow: View {
+    @ObservedObject var app: AppController
+
+    private var needsRepair: Bool {
+        app.axState == .review || app.axState == .signatureChanged
+    }
+
+    private var detail: String {
+        switch app.axState {
+        case .granted:
+            return "Windows go back to their glasses screens, and screen selection/gaze focuses the active window"
+        case .signatureChanged:
+            return "XRealDesk was updated/re-signed — macOS may still be holding an older Accessibility entry"
+        case .review:
+            return "Accessibility looks out of sync; re-enable XRealDesk in System Settings so screen focus works"
+        case .unavailable:
+            return "Accessibility didn't respond yet"
+        case .checking:
+            return "Checking Accessibility permission…"
+        case .denied:
+            return "Lets XRealDesk focus windows when switching screens and put windows back where they were"
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            CheckRow(app.accessibilityGranted ? .done : (needsRepair ? .todo : .optional),
+                     "Accessibility  ·  recommended",
+                     detail) {
+                if !app.accessibilityGranted {
+                    Button(needsRepair ? "Fix…" : "Allow…") { app.requestAccessibilityPermission() }
+                }
+            }
+            if needsRepair {
+                Text("If XRealDesk is already checked in Privacy & Security → Accessibility after an update, select it, click “−” to remove the stale entry, click “+” to re-add XRealDesk.app, then restart.")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 8) {
+                    Button("Open Accessibility Settings") { app.requestAccessibilityPermission() }
+                    Button("Reveal App") {
+                        NSWorkspace.shared.activateFileViewerSelecting([Bundle.main.bundleURL])
+                    }
+                    Button("Re-check") { app.refreshAccessibility() }
+                }
+                .controlSize(.small)
+            }
+        }
     }
 }
 

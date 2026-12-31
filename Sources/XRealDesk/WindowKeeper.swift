@@ -1,6 +1,7 @@
 import AppKit
 import ApplicationServices
 import CoreGraphics
+import os
 
 // Maps an Accessibility window element to its CGWindowID. Private but long-stable; used by every
 // macOS window manager (Rectangle, AltTab, yabai…).
@@ -38,8 +39,13 @@ final class WindowKeeper {
     }
 
     private(set) var entries: [UInt32: Entry] = [:]
-    /// Window you were last using on each screen.
-    private var lastFocused: [Int: CGWindowID] = [:]
+    /// Window you were last using on each display (keyed by `CGDirectDisplayID` + `pid` so Mac slot
+    /// shifts and reused window IDs never mix up focus history).
+    private var lastFocused: [CGDirectDisplayID: (pid: pid_t, id: CGWindowID)] = [:]
+    /// Cancels in-flight async AX raise calls whenever the user selects another screen or displays change.
+    private let focusGeneration = OSAllocatedUnfairLock(initialState: UInt64(0))
+    /// Called on main thread whenever an AX call returns `.apiDisabled` (e.g. post-re-sign TCC drift).
+    var onAXDisabled: (() -> Void)?
     /// While screens are being torn down / restored, positions are in flux: don't record them.
     var suspended = false
     private let axQueue = DispatchQueue(label: "XRealDesk.windows", qos: .userInitiated)
@@ -66,10 +72,11 @@ final class WindowKeeper {
         let onScreen: Bool
     }
 
-    /// Normal app windows, front to back.
-    private func liveWindows(onScreenOnly: Bool) -> [LiveWindow] {
+    /// Normal app windows, front to back. Returns `nil` when WindowServer enumeration fails
+    /// (distinguishing an enumeration error from an legitimately empty desktop).
+    private func readWindows(onScreenOnly: Bool, includeSmallUntitled: Bool = false) -> [LiveWindow]? {
         let opts: CGWindowListOption = onScreenOnly ? [.optionOnScreenOnly, .excludeDesktopElements] : [.optionAll, .excludeDesktopElements]
-        let list = (CGWindowListCopyWindowInfo(opts, kCGNullWindowID) as? [[String: Any]]) ?? []
+        guard let list = CGWindowListCopyWindowInfo(opts, kCGNullWindowID) as? [[String: Any]] else { return nil }
         return list.compactMap { w in
             guard (w[kCGWindowLayer as String] as? Int) == 0,
                   let id = w[kCGWindowNumber as String] as? CGWindowID,
@@ -78,11 +85,38 @@ final class WindowKeeper {
                   let x = b["X"], let y = b["Y"], let wd = b["Width"], let ht = b["Height"],
                   wd >= 80, ht >= 60,
                   // Untitled strips (browser popups, toolbars, infobars) aren't real windows to remember.
-                  !(((w[kCGWindowName as String] as? String) ?? "").isEmpty && ht < 200),
+                  includeSmallUntitled || !(((w[kCGWindowName as String] as? String) ?? "").isEmpty && ht < 200),
                   (w[kCGWindowAlpha as String] as? Double ?? 1) > 0.01 else { return nil }
             return LiveWindow(id: id, pid: pid, bounds: CGRect(x: x, y: y, width: wd, height: ht),
                               title: w[kCGWindowName as String] as? String,
                               onScreen: (w[kCGWindowIsOnscreen as String] as? Bool) ?? false)
+        }
+    }
+
+    private func liveWindows(onScreenOnly: Bool) -> [LiveWindow] {
+        readWindows(onScreenOnly: onScreenOnly) ?? []
+    }
+
+    func invalidateFocus() {
+        focusGeneration.withLock { $0 &+= 1 }
+    }
+
+    @discardableResult
+    private func checkedAX(_ error: AXError) -> AXError {
+        if error == .apiDisabled {
+            DispatchQueue.main.async { [weak self] in self?.onAXDisabled?() }
+        }
+        return error
+    }
+
+    /// Probes Accessibility with a real read so stale post-re-sign TCC grants (where `AXIsProcessTrusted`
+    /// may disagree or AX returns `.apiDisabled`) are detected reliably.
+    func probeAX(_ completion: @escaping @Sendable (AXError) -> Void) {
+        axQueue.async {
+            let system = AXUIElementCreateSystemWide()
+            var value: CFTypeRef?
+            let result = AXUIElementCopyAttributeValue(system, kAXFocusedApplicationAttribute as CFString, &value)
+            DispatchQueue.main.async { completion(result) }
         }
     }
 
@@ -102,18 +136,27 @@ final class WindowKeeper {
     ///   as "you moved it off the glasses" (and is forgotten) when displays have been stable, so
     ///   windows macOS shuffled around during a display change are remembered and put back.
     func snapshot(screens: [(index: Int, id: CGDirectDisplayID)], displaysStableFor: TimeInterval) {
-        guard !suspended, !screens.isEmpty else { return }
+        // Only snapshot active, non-mirrored virtual displays; never touch physical Mac displays
+        // and never wipe remembered entries if WindowServer enumeration fails or screens are absent.
+        let virtualScreens = screens.filter {
+            VirtualDisplayManager.isVirtual($0.id) && CGDisplayIsBuiltin($0.id) == 0
+                && CGDisplayIsActive($0.id) != 0 && CGDisplayIsInMirrorSet($0.id) == 0
+        }
+        guard !suspended, !virtualScreens.isEmpty, let live = readWindows(onScreenOnly: false) else {
+            onGlassesLastSnapshot.removeAll()
+            lastSnapshotTime = .distantPast
+            return
+        }
         let now = Date()
         // Nothing about the displays changed since the previous snapshot (snapshots are now rare:
         // only when the glasses' windows change), so a window that left the glasses was moved by you.
         let continuous = displaysStableFor > now.timeIntervalSince(lastSnapshotTime)
-        let live = liveWindows(onScreenOnly: false)
         let liveIDs = Set(live.map(\.id))
-        let presentScreens = Set(screens.map(\.index))
+        let presentScreens = Set(virtualScreens.map(\.index))
         var seen = Set<UInt32>()
         for w in live {
-            guard let i = WindowKeeper.screenIndex(of: w.bounds, screens: screens),
-                  let s = screens.first(where: { $0.index == i }) else { continue }
+            guard let i = WindowKeeper.screenIndex(of: w.bounds, screens: virtualScreens),
+                  let s = virtualScreens.first(where: { $0.index == i }) else { continue }
             // A window whose own screen is gone for now (fewer screens) is only visiting: it keeps
             // its home and goes back when that screen returns.
             if let old = entries[w.id], !presentScreens.contains(old.screen) {
@@ -150,6 +193,7 @@ final class WindowKeeper {
     }
 
     func save() {
+        guard !entries.isEmpty else { return }
         if let data = try? JSONEncoder().encode(Array(entries.values)) {
             UserDefaults.standard.set(data, forKey: storeKey)
         }
@@ -195,7 +239,7 @@ final class WindowKeeper {
         Log.info("Window memory: \(entries.count) remembered, \(jobs.count) to put back (\(skippedAlreadyThere) already on the glasses, \(skippedNoScreen) for screens that don't exist now)")
         guard !jobs.isEmpty else { completion(0); return }
         // To bring back afterwards if a full-screen window had to be moved (see below).
-        let usedBefore = screens.compactMap { s in lastFocused[s.index].map { (s.index, $0) } }
+        let usedBefore = screens.compactMap { s in lastFocused[s.id].map { (s.index, $0.id) } }
         let frontBefore = NSWorkspace.shared.frontmostApplication
         let pidOf = Dictionary(live.map { ($0.id, $0.pid) }, uniquingKeysWith: { a, _ in a })
         axQueue.async { [weak self] in
@@ -349,34 +393,78 @@ final class WindowKeeper {
         lastGlassesSignature = signature
         if let front = NSWorkspace.shared.frontmostApplication?.processIdentifier, front != ownPID,
            let w = live.first(where: { $0.pid == front }),
-           let i = WindowKeeper.screenIndex(of: w.bounds, screens: screens) {
-            lastFocused[i] = w.id
+           let display = screens.first(where: { CGDisplayBounds($0.id).contains(CGPoint(x: w.bounds.midX, y: w.bounds.midY)) }) {
+            lastFocused[display.id] = (w.pid, w.id)
         }
         return changed
     }
     private var lastGlassesSignature = 0
 
-    /// Give keyboard focus to the window you last used on `screen` (or its frontmost window).
-    func focus(screen: Int, displayID: CGDirectDisplayID) {
-        let live = liveWindows(onScreenOnly: true)
-        let bounds = CGDisplayBounds(displayID)
-        let onScreen = live.filter { bounds.contains(CGPoint(x: $0.bounds.midX, y: $0.bounds.midY)) }
-        guard let target = onScreen.first(where: { $0.id == lastFocused[screen] }) ?? onScreen.first else { return }
-        // Already focused? (frontmost app, and its frontmost window is this one)
-        if NSWorkspace.shared.frontmostApplication?.processIdentifier == target.pid,
-           live.first(where: { $0.pid == target.pid })?.id == target.id { return }
+    /// Give keyboard focus to the target display's frontmost window (when `explicit`, e.g. click or
+    /// shortcut) or last-used window (when gaze-switching). Works across both Mac and virtual slots.
+    /// If the display is an empty desktop on explicit selection, deactivates XRealDesk so its panel
+    /// does not keep swallowing keyboard input.
+    func focus(screen: Int, displayID: CGDirectDisplayID, explicit: Bool = false) {
+        let generation = focusGeneration
+        let token = generation.withLock { g -> UInt64 in g &+= 1; return g }
         let trusted = WindowKeeper.isTrusted
-        axQueue.async { [weak self] in
-            guard let self else { return }
-            if trusted, let win = self.axWindow(pid: target.pid, windowID: target.id) {
-                AXUIElementPerformAction(win, kAXRaiseAction as CFString)
-                AXUIElementSetAttributeValue(win, kAXMainAttribute as CFString, kCFBooleanTrue)
+
+        DispatchQueue.main.async { [weak self] in
+            guard let self, generation.withLock({ $0 == token }),
+                  CGDisplayIsActive(displayID) != 0,
+                  let live = self.readWindows(onScreenOnly: true, includeSmallUntitled: true) else { return }
+
+            let bounds = CGDisplayBounds(displayID)
+            let onScreen = live.filter { bounds.contains(CGPoint(x: $0.bounds.midX, y: $0.bounds.midY)) }
+            guard let first = onScreen.first else {
+                if explicit && NSApp.isActive { NSApp.deactivate() }
+                return
             }
-            DispatchQueue.main.async {
-                NSRunningApplication(processIdentifier: target.pid)?.activate()
+
+            let remembered = self.lastFocused[displayID]
+            let target = explicit
+                ? first
+                : (onScreen.first(where: { $0.pid == remembered?.pid && $0.id == remembered?.id }) ?? first)
+
+            // Already focused? (on gaze switch, skip redundant work; on explicit click, still yield from XRealDesk)
+            if !explicit,
+               NSWorkspace.shared.frontmostApplication?.processIdentifier == target.pid,
+               live.first(where: { $0.pid == target.pid })?.id == target.id {
+                return
             }
+
+            guard let app = NSRunningApplication(processIdentifier: target.pid), !app.isTerminated else { return }
+            self.lastFocused[displayID] = (target.pid, target.id)
+
+            if !app.isActive {
+                if NSApp.isActive {
+                    if #available(macOS 14.0, *) { NSApp.yieldActivation(to: app) }
+                }
+                if !app.activate(options: []) {
+                    Log.info("Focus activation did not immediately switch to pid \(target.pid)")
+                }
+            }
+
+            guard trusted else { return }
+            func raiseWhenActive(retry: Bool) {
+                guard generation.withLock({ $0 == token }), !app.isTerminated, CGDisplayIsActive(displayID) != 0 else { return }
+                if !app.isActive {
+                    if retry {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.10) { raiseWhenActive(retry: false) }
+                    }
+                    return
+                }
+                self.axQueue.async { [weak self] in
+                    guard let self, generation.withLock({ $0 == token }),
+                          let win = self.axWindow(pid: target.pid, windowID: target.id),
+                          generation.withLock({ $0 == token }) else { return }
+                    self.checkedAX(AXUIElementSetAttributeValue(win, kAXMainAttribute as CFString, kCFBooleanTrue))
+                    self.checkedAX(AXUIElementSetAttributeValue(self.axApp(target.pid), kAXFocusedWindowAttribute as CFString, win))
+                    self.checkedAX(AXUIElementPerformAction(win, kAXRaiseAction as CFString))
+                }
+            }
+            raiseWhenActive(retry: true)
         }
-        lastFocused[screen] = target.id
     }
 
     // MARK: Accessibility helpers (axQueue)
@@ -389,8 +477,8 @@ final class WindowKeeper {
 
     private func axWindows(pid: pid_t) -> [AXUIElement] {
         var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(axApp(pid), kAXWindowsAttribute as CFString, &value) == .success,
-              let list = value as? [AXUIElement] else { return [] }
+        let r = checkedAX(AXUIElementCopyAttributeValue(axApp(pid), kAXWindowsAttribute as CFString, &value))
+        guard r == .success, let list = value as? [AXUIElement] else { return [] }
         return list
     }
 

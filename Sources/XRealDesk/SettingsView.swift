@@ -108,6 +108,31 @@ struct SettingsView: View {
                     }
                 }
             }
+            Section("Performance & MacBook Air M1 (120Hz Eco)") {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(app.hardware.summary).font(.callout.weight(.medium))
+                        Text("Recommended for this Mac: \(app.hardware.recommendedProfile.title)")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                }
+                EcoTelemetry(eco: app.eco)
+                Picker("Performance profile", selection: Binding(
+                    get: { settings.performanceProfile },
+                    set: { settings.apply(profile: $0, includeScreenCount: false) }
+                )) {
+                    ForEach(PerformanceProfile.allCases) { p in
+                        Text(p.title).tag(p)
+                    }
+                }
+                .pickerStyle(.segmented)
+                Text(settings.performanceProfile.detail).font(.caption).foregroundStyle(.secondary)
+                Toggle("120Hz FP16 Eco shader (24px vertex grid + empty-pixel culling)", isOn: $settings.ecoShader)
+                Toggle("120Hz Adaptive Idle-Save (pauses DisplayLink when still, wakes instantly)", isOn: $settings.adaptiveIdleSave)
+                Toggle("Thermal & battery power governor (auto-steps down capture before FPS)", isOn: $settings.thermalGuard)
+                Toggle("3-tier gaze capture throttling (60/15/2 fps saves WindowServer power)", isOn: $settings.captureThrottle)
+            }
             Section("Permissions") {
                 PermissionRows(app: app)
                     .listRowInsets(EdgeInsets())
@@ -141,7 +166,13 @@ struct SettingsView: View {
         Form {
             Section("Layout") {
                 LayoutMap(app: app, live: app.live, settings: settings).frame(height: 150)
+                ScreenChips(app: app, live: app.live, settings: settings)
                 PresetTiles(settings: settings, columns: 6, height: 44)
+                Toggle("Include Mac's built-in screen in total count", isOn: $settings.includeMacScreen)
+                Text(settings.includeMacScreen
+                     ? "1 screen = Mac only (0 virtual) · 2 screens = Mac + 1 virtual · 3 screens = Mac + 2 virtual. Your Mac display's resolution and settings are never altered."
+                     : "Legacy mode: all glasses screens are separate virtual displays in addition to your Mac screen.")
+                    .font(.caption).foregroundStyle(.secondary)
                 Stepper("Number of screens: \(settings.screenCount)", value: $settings.screenCount, in: 1...Settings.maxScreens)
                 Picker("Rows", selection: $settings.rows) {
                     Text("One").tag(1); Text("Two").tag(2); Text("Three").tag(3)
@@ -166,8 +197,12 @@ struct SettingsView: View {
                     ForEach(ResolutionPreset.all) { Text($0.title).tag($0.id) }
                 }
                 Toggle("HiDPI: much sharper text (recommended)", isOn: $settings.hiDPI)
-                Picker("Refresh rate", selection: $settings.refreshRate) {
+                Picker("Glasses refresh rate", selection: $settings.refreshRate) {
                     Text("60 Hz").tag(60); Text("120 Hz").tag(120)
+                }
+                .pickerStyle(.segmented)
+                Picker("Virtual screens capture rate", selection: $settings.virtualRefreshRate) {
+                    Text("60 Hz (Eco)").tag(60); Text("120 Hz").tag(120)
                 }
                 .pickerStyle(.segmented)
             }
@@ -191,6 +226,11 @@ struct SettingsView: View {
                     }
                 }
                 Toggle("Make the middle glasses screen the main display", isOn: $settings.glassesIsMain)
+                    .disabled(settings.includeMacScreen)
+                if settings.includeMacScreen {
+                    Text("When Mac's screen is included, it stays your main display and virtual screens sit right beside it.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
             }
         }
         .formStyle(.grouped)
@@ -222,6 +262,9 @@ struct SettingsView: View {
                 Toggle("The cursor jumps to the screen you look at", isOn: $settings.cursorFollowsGaze)
                 Toggle("Typing goes to the window you last used on that screen", isOn: $settings.keyboardFollowsGaze)
                     .disabled(!settings.cursorFollowsGaze)
+                Toggle("Use macOS system cursor (failsafe)", isOn: $settings.useSystemCursor)
+                Text("Default off renders a crisp 120 Hz Metal cursor without extra screen captures. Turn on only if the cursor ever disappears on a specific macOS build.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
             Section("Straighten") {
                 ValueSlider(symbol: "level", title: "Rotation", value: $settings.rollDegrees, range: -15...15, step: 0.5) {
@@ -326,6 +369,23 @@ struct SettingsView: View {
     }
 }
 
+
+/// Live thermal & GPU frame time readout for Settings → General.
+private struct ThermalBadge: View {
+    @ObservedObject var live: LiveState
+    var body: some View {
+        HStack(spacing: 6) {
+            if live.gpuFrameMs > 0 {
+                Text(String(format: "%.2f ms GPU", live.gpuFrameMs))
+                    .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+            }
+            Text(live.thermalLabel)
+                .font(.caption.weight(.medium))
+                .padding(.horizontal, 8).padding(.vertical, 3)
+                .background(Capsule().fill(Color.secondary.opacity(0.15)))
+        }
+    }
+}
 
 /// Record a session, train a personal model, or go back to the default one.
 private struct PersonalModelControls: View {

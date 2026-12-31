@@ -1,9 +1,25 @@
 import AppKit
 import Combine
+import Darwin
 import Metal
 import QuartzCore
 import simd
 import XRCore
+
+struct EcoStats: Equatable {
+    var refreshHz = 120
+    var presentedFPS = 0
+    var idlePercent = 0
+    var captureCap = 60
+    var gpuMs = 0.0
+    var lowPower = false
+    var thermal = "Nominal"
+}
+
+/// Separate 1 Hz observable so ControlPanel & SettingsView telemetry never triggers 15–60 Hz SwiftUI redraws.
+final class EcoLive: ObservableObject {
+    @Published var stats = EcoStats()
+}
 
 /// Owns everything and keeps it consistent. All state changes funnel into `reconcile()`, which is
 /// idempotent: it looks at what's actually connected and makes the app match. That's what makes
@@ -27,6 +43,9 @@ final class LiveState: ObservableObject {
     @Published var imuRate: Double = 0
     /// The glasses are in their side-by-side 3D mode (button), running at 60 Hz.
     @Published var sideBySide = false
+    /// Live thermal status and GPU frame time (for MacBook Air M1 thermal visibility).
+    @Published var thermalLabel = "Nominal"
+    @Published var gpuFrameMs: Double = 0
 }
 
 final class AppController: ObservableObject {
@@ -43,6 +62,10 @@ final class AppController: ObservableObject {
     @Published private(set) var needsRelaunchForPermission = false
     /// Accessibility permission (window memory + keyboard focus following your eyes).
     @Published private(set) var accessibilityGranted = WindowKeeper.isTrusted
+    /// Detailed Accessibility permission state (detects post-re-sign TCC drift).
+    @Published private(set) var axState: AXPermissionState = .checking
+    /// Active display slots shown in the glasses (Mac built-in + virtual displays, ordered by layout).
+    @Published private(set) var displaySlots: [DisplaySlot] = []
     /// Taken off your face (wear sensor): drawing is paused.
     @Published private(set) var glassesOffFace = false
     /// Called right before XRealDesk restarts itself (so the UI can remember where it was).
@@ -50,11 +73,28 @@ final class AppController: ObservableObject {
     /// Fast-changing values (gaze, fps…) live in their own object so only the small views that
     /// show them re-render, not the whole settings UI.
     let live = LiveState()
+    let eco = EcoLive()
 
     let settings = Settings()
+    private(set) lazy var power = PowerGovernor(settings: settings)
     let preview: Bool
     /// Set by the app delegate: opens the control panel (⌃⌥X).
     var onShowControlPanel: (() -> Void)?
+
+    /// True only while a popover, floating panel, settings or setup window is actually visible.
+    /// When false, `LiveState` & `EcoLive` publish 0 SwiftUI updates (zero background UI CPU).
+    var uiVisible = false {
+        didSet {
+            guard uiVisible != oldValue else { return }
+            if uiVisible {
+                everyLive.next = 0
+                everyStats.next = 0
+                wakeUI()
+            }
+        }
+    }
+    /// Non-published raw telemetry (safe to read when UI is hidden, e.g. from menuNeedsUpdate).
+    private(set) var rawEco = EcoStats()
 
     // MARK: Subsystems
 
@@ -92,6 +132,7 @@ final class AppController: ObservableObject {
     private var screenChangeObserver: NSObjectProtocol?
     private var failedRepairs = 0
     private var lastNearView: [Int: TimeInterval] = [:]
+    private var lastGazedAt: [Int: TimeInterval] = [:]
     private var lastRestoreAt: Date?
     private var lastStallRecovery: TimeInterval = 0
     private var lastResync: TimeInterval = 0
@@ -101,10 +142,53 @@ final class AppController: ObservableObject {
     private var pendingFocus: (screen: Int, display: CGDirectDisplayID, since: CFTimeInterval)?
     /// Guided tracking session in progress (TrackingSession.swift).
     private var calibration: TrackingSession?
-    /// Capture screens out of view at a trickle (`set capturethrottle=1`). Off: panning onto a
-    /// screen showed its content up to 0.1 s old, then snapped to current (a hop); in a blind A/B
-    /// the user preferred full rate everywhere, and dropped frames didn't change.
-    private var captureThrottle = false
+    /// Capture screens out of view at a trickle (`set capturethrottle=1`, or enabled by M1/Air Eco profile).
+    private var captureThrottleOverride: Bool?
+    private var effectiveCaptureThrottle: Bool {
+        captureThrottleOverride ?? settings.captureThrottle || power.budget.look.forceCaptureThrottle
+    }
+    var hardware: HardwareInfo { settings.hardware }
+
+    /// Adaptive main-thread polling rates (60/30/5/1 Hz) with timer coalescing tolerance so M1
+    /// CPU cores sleep instead of waking 60x/s while reading or idle.
+    private enum TickRate: Double {
+        case fast = 60, active = 30, idle = 5, paused = 1
+        var interval: Double { 1.0 / rawValue }
+        var tolerance: Double { interval * (self == .fast ? 0.1 : self == .active ? 0.25 : 0.4) }
+    }
+    private struct Every {
+        let interval: Double
+        var next: Double = 0
+        mutating func due(_ now: Double) -> Bool {
+            guard now >= next else { return false }
+            next = now + interval
+            return true
+        }
+    }
+    private var tickRate: TickRate = .active
+    private var activeUntil: Double = 0
+    private var lastTickAt: Double = 0
+    private var wakeMonitors: [Any] = []
+    private var axCheckGeneration: UInt64 = 0
+    private enum AXKey {
+        static let ever = "ax.everTrusted"
+        static let hash = "ax.lastWorkingCDHash"
+    }
+    private var everyLive = Every(interval: 1.0 / 15)   // 15 Hz when UI visible
+    private var everyStats = Every(interval: 1.0)       // 1 Hz telemetry
+    private var everySize = Every(interval: 1.0)
+    private var everyFPS = Every(interval: 1.0)
+    private var everyMode = Every(interval: 2.0)
+    private var everyHealth = Every(interval: 2.0)
+    private var everyArrange = Every(interval: 2.0)
+    private var everyTrust = Every(interval: 2.0)
+    private var everySave = Every(interval: 30.0)
+    private var everyWindowCheck = Every(interval: 0.25)
+    private var lastCursorSeed: Int32?
+    private var lastCursorCheck: Double = 0
+    private static let cursorSeedFn: (@convention(c) () -> Int32)? =
+        dlsym(UnsafeMutableRawPointer(bitPattern: -2), "CGSCurrentCursorSeed")
+            .map { unsafeBitCast($0, to: (@convention(c) () -> Int32).self) }
 
     private var blindMapping: [HeadPredictor.Model] = []
     private var blindIndex = 0
@@ -120,7 +204,12 @@ final class AppController: ObservableObject {
 
     private(set) var layout = ScreenLayout()
     /// Renders on its own thread; nil while there's no output window.
-    private var compositor: Compositor?
+    private var compositor: Compositor? {
+        didSet {
+            compositor?.onPark = { [weak self] in self?.armWakeMonitors() }
+            if compositor == nil { disarmWakeMonitor() }
+        }
+    }
     /// Focused screen (kept in front in smooth-follow / locked modes). Mirrors the compositor's.
     private var focusIndex = 0
     private var lastGaze: Int?
@@ -150,8 +239,14 @@ final class AppController: ObservableObject {
     }
 
     func start() {
-        Log.info("XRealDesk starting (preview: \(preview)) on macOS \(ProcessInfo.processInfo.operatingSystemVersionString)")
+        Log.info("XRealDesk starting (preview: \(preview)) on \(hardware.summary) — profile: \(settings.performanceProfile.title)")
+        live.thermalLabel = power.budget.look.label
+        rawEco.thermal = power.budget.look.label
+        rawEco.refreshHz = settings.refreshRate
+        rawEco.captureCap = power.budget.gazedFPS
+        power.onBudgetChange = { [weak self] budget in self?.powerBudgetChanged(budget) }
         hid.logger = { Log.info("[glasses] \($0)") }
+        hid.onMotionWake = { [weak self] q, speed in self?.compositor?.wake(orientation: q, angularSpeed: speed) }
         hid.onStateChange = { [weak self] state in self?.glassesStateChanged(state) }
         hid.onDeviceInfo = { [weak self] info in
             self?.deviceInfo = info
@@ -176,14 +271,20 @@ final class AppController: ObservableObject {
         lastHotkeys = settings.hotkeysEnabled
 
         NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
+            DisplayBoundsCache.invalidate(changing: false)
             self?.lastDisplayChange = Date()
             self?.scheduleReconcile(after: 0.4)
         }
+        NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.refreshAccessibility()
+        }
         let ws = NSWorkspace.shared.notificationCenter
         ws.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            DisplayBoundsCache.invalidate(changing: false)
             self?.systemDidWake()
         }
         ws.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            DisplayBoundsCache.invalidate(changing: false)
             self?.scheduleReconcile(after: 1.0)
         }
         let dnc = DistributedNotificationCenter.default()
@@ -308,8 +409,22 @@ final class AppController: ObservableObject {
                 self.hud(["Scan compensation: bottom → top", "Scan compensation off", "Scan compensation: top → bottom"][self.settings.scanOut + 1])
             case "scanscale":   // scan-out compensation strength (0…2, default 0.4)
                 if let x = Float(v), x.isFinite { self.scanScale = min(max(x, 0), 2); self.pushConfig() }
-            case "capturethrottle":   // 1 = capture screens out of view at a trickle, 0 = all at full rate (default)
-                self.captureThrottle = v == "1"
+            case "capturethrottle":   // 1 = capture screens out of view at a trickle, 0 = all at full rate, auto = follow profile
+                self.captureThrottleOverride = v == "auto" ? nil : (v == "1")
+            case "profile":
+                if let p = PerformanceProfile(rawValue: v) {
+                    self.settings.apply(profile: p, includeScreenCount: false)
+                    self.hud("Profile: \(p.title)")
+                }
+            case "thermalguard":
+                self.settings.thermalGuard = v != "0"
+                self.power.refresh()
+            case "ecoshader":
+                self.settings.ecoShader = v != "0"
+                self.pushConfig()
+            case "idlesave":
+                self.settings.adaptiveIdleSave = v != "0"
+                self.pushConfig()
             case "calibrate":   // guided tracking calibration: 1 start, 0 cancel
                 // "screenN" starts it on glasses screen N (tests).
                 if v == "0" { self.calibration?.cancel() }
@@ -334,6 +449,8 @@ final class AppController: ObservableObject {
             .store(in: &cancellables)
 
         windows.suspended = true   // until the first restore after the screens come up
+        windows.onAXDisabled = { [weak self] in self?.markAXLost(apiDisabled: true) }
+        refreshAccessibility()
         cursor.onGazeSwitch = { [weak self] index, displayID in
             guard let self, self.settings.keyboardFollowsGaze else { return }
             // Don't hand the keyboard over immediately: see tick() for the settle/typing guards.
@@ -401,7 +518,7 @@ final class AppController: ObservableObject {
 
     private func reconcile() {
         reconcileWork = nil
-        let gid = preview ? nil : DisplayConfigurator.findGlassesDisplay()
+        let gid = preview ? nil : DisplayConfigurator.findGlassesDisplay(lastKnown: glassesDisplayID)
 
         if !preview {
             // Glasses taken off: leave everything paused (and, after a while, the glasses mirrored)
@@ -418,16 +535,14 @@ final class AppController: ObservableObject {
                 // Hide immediately so a full-screen black window never lands on the laptop screen.
                 compositor?.stop()
                 window?.orderOut(nil)
-                if !virtualDisplays.screens.isEmpty && teardownWork == nil {
-                    // Grace period: brief cable glitches shouldn't shuffle all your windows around.
-                    // A 2D↔3D switch takes the glasses' display away for ~10 s, so wait longer then.
-                    // Still connected over USB (motion data flowing) = the glasses changing display
-                    // mode or a brief blip, not an unplug: give it time to come back.
+                if !displaySlots.isEmpty && teardownWork == nil {
+                    // Grace period: brief cable glitches and 2D↔3D switches (~10 s display absence)
+                    // shouldn't shuffle all your windows around.
                     let stillConnected: Bool = { if case .tracking = glassesState { return true }; return false }()
-                    let grace: TimeInterval = stillConnected ? 30 : 4
+                    let grace: TimeInterval = stillConnected ? 30 : 15
                     let work = DispatchWorkItem { [weak self] in
                         guard let self, self.glassesDisplayID == nil else { return }
-                        Log.info("Glasses display absent for \(Int(grace))s; removing virtual screens")
+                        Log.info("Glasses display absent for \(Int(grace))s; stopping virtual screens and captures")
                         self.stopEverything()
                     }
                     teardownWork = work
@@ -456,7 +571,11 @@ final class AppController: ObservableObject {
                 }
                 if extendAttempts < 4 {
                     extendAttempts += 1
-                    DisplayConfigurator.extend(gid)
+                    // Safe macOS 27 mirror escalation: appOnly -> session only (never auto-escalate
+                    // to `.permanent`, so quitting always cleanly restores the user's Mac display setup).
+                    let scope: DisplayConfigurator.ExtendScope = extendAttempts >= 3 ? .session : .appOnly
+                    Log.info("Glasses display \(gid) is mirrored (attempt \(extendAttempts), scope=\(scope.rawValue)); topology: \(DisplayConfigurator.diagnosticSummary())")
+                    DisplayConfigurator.extend(gid, scope: scope)
                     scheduleReconcile(after: 1.0)
                 } else {
                     Log.error("Glasses display stays mirrored; set it to 'Extended' in System Settings > Displays")
@@ -464,6 +583,11 @@ final class AppController: ObservableObject {
                 return
             }
             extendAttempts = 0
+            // Ensure glasses display runs native 1x resolution @ max Hz (avoids 3840x2160 HiDPI scaling).
+            if DisplayConfigurator.useNativeMode(gid) {
+                scheduleReconcile(after: 0.6)
+                return
+            }
         }
 
         ensureVirtualDisplays()
@@ -478,56 +602,114 @@ final class AppController: ObservableObject {
         ensureWindow(on: screen)
         cursor.guardDisplay = preview ? nil : gid
         arrangeIfNeeded(glasses: gid)
-        // Captures that were paused (glasses off) or lost resume here once the screens are up.
-        if !glassesOff, !virtualDisplays.screens.isEmpty, captures.count < virtualDisplays.screens.count,
-           virtualDisplays.screens.allSatisfy({ CGDisplayIsOnline($0.id) != 0 }) {
+        // Captures that were paused (glasses off) or lost resume here once the displays are up.
+        if !glassesOff, !displaySlots.isEmpty, captures.count < displaySlots.count,
+           displaySlots.allSatisfy({ CGDisplayIsOnline($0.id) != 0 }) {
             syncCaptures(restartAll: false)
+        }
+        refreshCaptureExclusions()
+    }
+
+    private func dropCaptures(_ predicate: (DisplayCapture) -> Bool) {
+        let dead = captures.filter(predicate)
+        guard !dead.isEmpty else { return }
+        dead.forEach { $0.stop(); forgetTextures($0.index) }
+        captures.removeAll(where: predicate)
+        pushCaptures()
+    }
+
+    private func applySlots(mac: CGDirectDisplayID?) {
+        if let mac { settings.updateMacAspect(display: mac) }
+        let next = DisplaySlot.build(
+            total: settings.screenCount,
+            rows: settings.rows,
+            mac: mac,
+            virtuals: virtualDisplays.screens.map { (index: $0.index, id: $0.id, point: $0.pointSize, pixel: $0.pixelSize) }
+        )
+        let newLayout = settings.layout(macIncluded: mac != nil)
+        let slotsChanged = next != displaySlots
+        let layoutChanged = newLayout != layout
+        if slotsChanged {
+            displaySlots = next
+            activeScreenCount = next.count
+            pendingFocus = nil
+            windows.invalidateFocus()
+            // Drop any capture whose display disappeared, moved slot index, or changed ecoBuiltIn cap.
+            dropCaptures { c in
+                guard let slot = next.first(where: { $0.id == c.displayID && $0.index == c.index }) else { return true }
+                let wantEcoCap = slot.isMacMain && !settings.hiDPI && CGDisplayIsBuiltin(slot.id) != 0
+                return c.ecoBuiltIn != wantEcoCap
+            }
+            cursor.reset()
+        }
+        if layoutChanged {
+            layout = newLayout
+            focusIndex = min(focusIndex, max(0, layout.panels.count - 1))
+        }
+        if slotsChanged || layoutChanged {
+            pushConfig()
+            pushCaptures()
         }
     }
 
     private func ensureVirtualDisplays() {
-        if !virtualDisplays.screens.isEmpty, virtualDisplays.signature != settings.displaySignature {
-            // Fewer screens: first move the windows off the screens about to go onto the ones that
-            // stay (they remember their home and return when it does), then remove the screens.
-            let keep = settings.screenCount
-            if settings.windowMemory, keep < virtualDisplays.screens.count, evacuatedFor != settings.displaySignature,
+        let mac = settings.includeMacScreen ? DisplaySlot.physicalMac(excluding: glassesDisplayID) : nil
+        if let mac { settings.updateMacAspect(display: mac) }
+        let want = mac == nil ? settings.screenCount : settings.virtualCount
+        let sig = settings.displaySignature(virtualCount: want)
+
+        if want == 0 {
+            if !virtualDisplays.screens.isEmpty {
+                rememberWindows()
+                displayGeneration += 1   // cancel any in-flight waitForDisplaysThenCapture
+                virtualDisplays.destroyAll()
+                arrangedKey = nil
+                lastPlannedOrigins = [:]
+                evacuatedFor = nil
+            }
+            windows.suspended = false
+            applySlots(mac: mac)
+            if !glassesOff { syncCaptures(restartAll: false) }
+            return
+        }
+
+        if virtualDisplays.screens.isEmpty {
+            windows.suspended = true   // 0 -> N: avoid empty snapshot before restore
+        } else if virtualDisplays.signature != sig {
+            // Fewer virtual screens: evacuate leaving windows onto remaining virtual screens first.
+            if settings.windowMemory, want < virtualDisplays.screens.count, evacuatedFor != sig,
                WindowKeeper.isTrusted {
                 rememberWindows()
-                evacuatedFor = settings.displaySignature
+                evacuatedFor = sig
                 let list = virtualScreenList
-                windows.evacuate(from: list.filter { $0.index >= keep }, to: list.filter { $0.index < keep }) { [weak self] moved in
+                windows.evacuate(from: list.filter { $0.index >= want }, to: list.filter { $0.index < want }) { [weak self] moved in
                     self?.scheduleReconcile(after: moved > 0 ? 0.3 : 0)
                 }
                 return
             }
             rememberWindows()
         }
-        let result = virtualDisplays.sync(count: settings.screenCount, resolution: settings.resolution,
-                                          hiDPI: settings.hiDPI, refreshRate: settings.refreshRate)
-        if result != .unchanged { evacuatedFor = nil }   // the next shrink moves windows again
+
+        let result = virtualDisplays.sync(count: want, resolution: settings.resolution,
+                                          hiDPI: settings.hiDPI, refreshRate: settings.virtualRefreshRate,
+                                          lowMemoryHeadroom: settings.lowMemoryHeadroom)
+        if result != .unchanged { evacuatedFor = nil }
         switch result {
         case .unchanged:
+            applySlots(mac: mac)
             return
         case .recreated:
-            stopCaptures()
+            // Keep the Mac's capture alive if it's still in the same slot; drop virtual captures.
+            dropCaptures { $0.displayID != mac }
             forgetTextures(nil)
             cursor.reset()
         case .remoded:
-            // Same displays, new pixel size: captures must be reconfigured.
             restartCapturesAfterModes = true
             forgetTextures(nil)
-            fallthrough
         case .resized:
-            // Keep existing screens (and their windows); drop captures for removed ones.
-            let live = Set(virtualDisplays.screens.map(\.id))
-            captures.filter { !live.contains($0.displayID) }.forEach { c in
-                c.stop()
-                forgetTextures(c.index)
-            }
-            captures.removeAll { !live.contains($0.displayID) }
-            pushCaptures()
+            break
         }
-        activeScreenCount = virtualDisplays.screens.count
+        applySlots(mac: mac)
         arrangedKey = nil
         arrangeAttempts = 0
         displayGeneration += 1
@@ -565,18 +747,44 @@ final class AppController: ObservableObject {
 
     private func arrangeIfNeeded(glasses: CGDirectDisplayID?) {
         let ids = virtualDisplays.screens.map(\.id)
-        guard !ids.isEmpty, ids.allSatisfy({ CGDisplayIsOnline($0) != 0 }) else { return }
+        let mac = displaySlots.first(where: \.isMacMain)
+        // Mac-only 1-screen mode: no virtual displays to arrange; only park glasses if needed.
+        if ids.isEmpty {
+            guard let glasses, mac != nil, CGDisplayIsOnline(glasses) != 0 else { return }
+            let key = "maconly-\(mac!.id)-\(glasses)-\(Int(CGDisplayBounds(glasses).width))"
+            guard arrangedKey != key, arrangeAttempts < 3 else { return }
+            arrangeAttempts += 1
+            let origins = DisplayConfigurator.plannedOrigins(
+                virtualIDs: [], count: 1, rows: 1, pointSize: mac!.pointSize,
+                glasses: glasses, mainIndex: nil, includeMacScreen: true
+            )
+            DisplayConfigurator.arrange(origins, protectBuiltIn: true)
+            arrangedKey = key
+            return
+        }
+        guard ids.allSatisfy({ CGDisplayIsOnline($0) != 0 }) else { return }
+        // macOS 27 guard: ensure none of the virtual displays were auto-mirrored by WindowServer.
+        DisplayConfigurator.unmirrorVirtualDisplays(ids)
         let glassesWidth = glasses.map { Int(CGDisplayBounds($0).width) } ?? 0
         let custom = settings.customOffsets.sorted { $0.key < $1.key }.map { "\($0.key):\(Int($0.value.x)),\(Int($0.value.y))" }.joined(separator: ";")
-        let key = "\(ids)-\(glasses ?? 0)-\(glassesWidth)-\(settings.rows)-\(settings.glassesIsMain)-\(settings.placement.rawValue)-\(custom)"
+        let macKey = mac.map { "\($0.id)@\($0.index)/\(Int($0.pointSize.width))x\(Int($0.pointSize.height))" } ?? "none"
+        let key = "\(ids)-\(glasses ?? 0)-\(glassesWidth)-\(settings.rows)-\(settings.glassesIsMain)-\(settings.placement.rawValue)-\(custom)-\(macKey)"
         guard arrangedKey != key, arrangeAttempts < 6 else { return }
         arrangeAttempts += 1
+        let includeMac = mac != nil && settings.placement != .custom
         let origins = DisplayConfigurator.plannedOrigins(
-            virtualIDs: ids, count: ids.count, rows: settings.rows,
-            pointSize: virtualDisplays.screens[0].pointSize, glasses: glasses,
-            mainIndex: settings.glassesIsMain ? centerPanelIndex() : nil,
-            placement: settings.placement, customOffsets: settings.customOffsets)
-        DisplayConfigurator.arrange(origins)
+            virtualIDs: ids,
+            count: includeMac ? displaySlots.count : ids.count,
+            rows: settings.rows,
+            pointSize: virtualDisplays.screens[0].pointSize,
+            glasses: glasses,
+            mainIndex: (settings.glassesIsMain && !includeMac) ? centerPanelIndex() : nil,
+            placement: settings.placement,
+            customOffsets: settings.customOffsets,
+            includeMacScreen: includeMac
+        )
+        let allowMainPivot = settings.glassesIsMain && !includeMac
+        DisplayConfigurator.arrange(origins, protectBuiltIn: !allowMainPivot)
         arrangedKey = key
         lastPlannedOrigins = origins
         // WindowServer places newly attached displays asynchronously and can override us; verify and retry.
@@ -599,6 +807,13 @@ final class AppController: ObservableObject {
         }
     }
 
+    private func refreshCaptureExclusions() {
+        guard let w = window else { return }
+        for c in captures {
+            c.setExcludedWindows(w.captureExclusions(for: c.displayID))
+        }
+    }
+
     private func ensureWindow(on screen: NSScreen?) {
         guard let renderer else { return }
         if window == nil {
@@ -606,10 +821,12 @@ final class AppController: ObservableObject {
             w.hostView.metalLayer.device = renderer.device
             window = w
             let c = Compositor(renderer: renderer, layer: w.hostView.metalLayer, hid: hid)
+            c.onAttentionChange = { [weak self] in self?.wakeUI() }
             compositor = c
-            // A new compositor starts without a cursor image: send it the current one again.
+            // Seed a guaranteed arrow cursor immediately so the pointer is never invisible on launch.
             cursorSignature = ""
-            c.setCursorVisible(cursorVisible)
+            if let arrow = CursorImage.arrow { c.setCursor(arrow) }
+            c.setCursorMode(system: settings.useSystemCursor, visible: true)
             // The display link binds to whichever screen the window is on when it starts. After a
             // move (e.g. the glasses' display dropped and came back) restart it once the window has
             // really landed, or frames get paced by the wrong display (the laptop's, at 80 Hz).
@@ -617,8 +834,9 @@ final class AppController: ObservableObject {
             screenChangeObserver = NotificationCenter.default.addObserver(forName: NSWindow.didChangeScreenNotification, object: w, queue: .main) { [weak self, weak w] _ in
                 guard let self, let w, let c = self.compositor, w.isVisible, !self.glassesOff else { return }
                 Log.info("Output window moved to \(w.screen?.localizedName ?? "?"); re-syncing to its refresh rate")
+                self.refreshCaptureExclusions()
                 c.stop()
-                c.start(fps: w.screen?.maximumFramesPerSecond ?? 120)
+                c.start(fps: self.effectiveRenderFPS(for: w.screen))
             }
             pushConfig()
             pushCaptures()
@@ -632,10 +850,37 @@ final class AppController: ObservableObject {
         if window?.isVisible == false {
             window?.orderFrontRegardless()
         }
-        compositor?.start(fps: (screen ?? window?.screen)?.maximumFramesPerSecond ?? 120)
+        refreshCaptureExclusions()
+        compositor?.start(fps: effectiveRenderFPS(for: screen ?? window?.screen))
     }
 
-    /// Make captures match the virtual displays. Only starts what's missing unless `restartAll`.
+    /// Respects the user's selected glasses refresh rate (120 Hz in M1 120Hz Eco), the display's
+    /// physical ceiling, and the PowerGovernor (only drops to 60 Hz on `.critical`).
+    private func effectiveRenderFPS(for screen: NSScreen?) -> Int {
+        let displayMax = screen?.maximumFramesPerSecond ?? 120
+        var target = min(displayMax, power.budget.renderFPS)
+        if let cap = power.budget.look.fpsCap { target = min(target, cap) }
+        return max(30, target)
+    }
+
+    private func powerBudgetChanged(_ budget: PowerBudget) {
+        let label = budget.look.label
+        live.thermalLabel = label
+        rawEco.thermal = label
+        rawEco.lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+        rawEco.captureCap = budget.gazedFPS
+        Log.info("Power budget changed: \(label) (render \(budget.renderFPS)Hz, capture \(budget.gazedFPS)/\(budget.peripheralFPS)/\(budget.offscreenFPS)fps, ecoShader=\(budget.look.forceEcoShader))")
+        if settings.thermalGuard, budget.tier == .hot || budget.tier == .critical {
+            hud("Cooling guard active — \(label)")
+        }
+        pushConfig()
+        if let w = window, !glassesOff, compositor?.isRunning == true {
+            compositor?.start(fps: effectiveRenderFPS(for: w.screen))
+        }
+    }
+
+    /// Make captures match the active `displaySlots` (Mac built-in + virtual displays).
+    /// Only starts what's missing unless `restartAll`. Excludes `GlassesWindow` before start to prevent hall-of-mirrors.
     private func syncCaptures(restartAll: Bool) {
         guard let device = renderer?.device else { return }
         permissionGranted = CGPreflightScreenCaptureAccess()
@@ -645,8 +890,18 @@ final class AppController: ObservableObject {
             return
         }
         if restartAll { stopCaptures() }
-        for s in virtualDisplays.screens where !captures.contains(where: { $0.displayID == s.id }) {
-            let c = DisplayCapture(displayID: s.id, index: s.index, device: device, refreshRate: settings.refreshRate)
+        for s in displaySlots where !captures.contains(where: { $0.displayID == s.id && $0.index == s.index }) {
+            let c = DisplayCapture(
+                displayID: s.id,
+                index: s.index,
+                device: device,
+                refreshRate: settings.virtualRefreshRate,
+                queueDepth: settings.captureQueueDepth,
+                limitBuiltIn: s.isMacMain && !settings.hiDPI,
+                showsCursor: settings.useSystemCursor
+            )
+            if let w = window { c.setExcludedWindows(w.captureExclusions(for: s.id)) }
+            c.onFrameArrived = { [weak self] in self?.compositor?.wake() }
             captures.append(c)
             c.start()
         }
@@ -679,11 +934,16 @@ final class AppController: ObservableObject {
         virtualDisplays.screens.map { (index: $0.index, id: $0.id) }
     }
 
+    private var slotScreenList: [(index: Int, id: CGDirectDisplayID)] {
+        displaySlots.map { (index: $0.index, id: $0.id) }
+    }
+
     private func restoreWindows() {
+        let vScreens = virtualScreenList
+        guard settings.windowMemory, !vScreens.isEmpty else { windows.suspended = false; return }
         lastRestoreAt = Date()
-        guard settings.windowMemory else { windows.suspended = false; return }
-        Log.info("Window memory: restore requested for \(virtualScreenList.count) screen(s)")
-        windows.restore(screens: virtualScreenList) { [weak self] moved in
+        Log.info("Window memory: restore requested for \(vScreens.count) virtual screen(s)")
+        windows.restore(screens: vScreens) { [weak self] moved in
             guard let self else { return }
             // Let moved windows settle before recording positions again.
             DispatchQueue.main.asyncAfter(deadline: .now() + (moved > 0 ? 1.0 : 0)) { self.windows.suspended = false }
@@ -697,8 +957,7 @@ final class AppController: ObservableObject {
         compositor?.stop()
         compositor = nil
         if let o = screenChangeObserver { NotificationCenter.default.removeObserver(o); screenChangeObserver = nil }
-        uiTimer?.invalidate()
-        uiTimer = nil
+        stopUITimer()
         window?.orderOut(nil)
         window = nil
         scheduleReconcile()
@@ -709,11 +968,12 @@ final class AppController: ObservableObject {
         displayGeneration += 1
         stopCaptures()
         virtualDisplays.destroyAll()
+        displaySlots = []
         activeScreenCount = 0
+        windows.invalidateFocus()
         compositor?.stop()
         compositor = nil
-        uiTimer?.invalidate()
-        uiTimer = nil
+        stopUITimer()
         renderer?.forgetAll()   // stop() waited for the render thread to exit
         if let o = screenChangeObserver { NotificationCenter.default.removeObserver(o); screenChangeObserver = nil }
         window?.orderOut(nil)
@@ -729,7 +989,7 @@ final class AppController: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
             guard let self else { return }
             self.reconcile()
-            if !self.virtualDisplays.screens.isEmpty, !self.glassesOff { self.syncCaptures(restartAll: true) }
+            if !self.displaySlots.isEmpty, !self.glassesOff { self.syncCaptures(restartAll: true) }
         }
     }
 
@@ -818,6 +1078,66 @@ final class AppController: ObservableObject {
         if !WindowKeeper.requestTrust() {
             NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!)
         }
+        refreshAccessibility()
+    }
+
+    private func markAXLost(apiDisabled: Bool) {
+        axCheckGeneration &+= 1
+        let defaults = UserDefaults.standard
+        let oldHash = defaults.data(forKey: AXKey.hash)
+        let currentHash = AXIdentity.currentHash
+        if let oldHash, let currentHash, oldHash != currentHash {
+            axState = .signatureChanged
+        } else if defaults.bool(forKey: AXKey.ever) || (apiDisabled && AXIsProcessTrusted()) {
+            axState = .review
+        } else {
+            axState = .denied
+        }
+        if accessibilityGranted { accessibilityGranted = false }
+    }
+
+    /// Re-verifies Accessibility with both `AXIsProcessTrusted()` and a live `probeAX` read,
+    /// detecting stale post-re-sign TCC grants where the app was rebuilt/re-signed.
+    func refreshAccessibility() {
+        axCheckGeneration &+= 1
+        let gen = axCheckGeneration
+        guard AXIsProcessTrusted() else {
+            markAXLost(apiDisabled: false)
+            return
+        }
+        UserDefaults.standard.set(true, forKey: AXKey.ever)
+        windows.probeAX { [weak self] error in
+            guard let self, self.axCheckGeneration == gen else { return }
+            guard AXIsProcessTrusted() else {
+                self.markAXLost(apiDisabled: false)
+                return
+            }
+            switch error {
+            case .success:
+                let wasGranted = self.accessibilityGranted
+                self.axState = .granted
+                self.accessibilityGranted = true
+                if let h = AXIdentity.currentHash {
+                    UserDefaults.standard.set(h, forKey: AXKey.hash)
+                }
+                if !wasGranted {
+                    Log.info("Accessibility verified (CDHash \(AXIdentity.currentHashHex.prefix(12)))")
+                    self.restoreWindows()
+                }
+            case .apiDisabled:
+                self.markAXLost(apiDisabled: true)
+            default:
+                // Some environments return `.noValue` when no app is focused yet; treat trust as valid
+                // unless `.apiDisabled`, while keeping `.unavailable` only before first grant.
+                let wasGranted = self.accessibilityGranted
+                self.axState = .granted
+                self.accessibilityGranted = true
+                if let h = AXIdentity.currentHash {
+                    UserDefaults.standard.set(h, forKey: AXKey.hash)
+                }
+                if !wasGranted { self.restoreWindows() }
+            }
+        }
     }
 
     func requestScreenRecordingPermission() {
@@ -900,14 +1220,17 @@ final class AppController: ObservableObject {
                 UserDefaults.standard.set(settings.rollDegrees, forKey: key)
             }
         }
-        let newLayout = settings.layout()
+        let macIncluded = displaySlots.contains(where: \.isMacMain) || settings.includeMacScreen
+        let newLayout = settings.layout(macIncluded: macIncluded)
         if newLayout != layout {
             layout = newLayout
             focusIndex = min(focusIndex, max(0, layout.panels.count - 1))
             arrangedKey = nil
             arrangeAttempts = 0
         }
+        power.refresh()
         pushConfig()   // every change reaches the render thread
+        compositor?.setCursorMode(system: settings.useSystemCursor, visible: !settings.useSystemCursor && cursorVisible)
 
         cursor.gazeFollowEnabled = settings.cursorFollowsGaze
         if settings.hotkeysEnabled != lastHotkeys {
@@ -935,10 +1258,20 @@ final class AppController: ObservableObject {
         }
         lastSettingsSnapshot = snap
 
-        if settings.displaySignature != virtualDisplays.signature {
-            scheduleReconcile(after: 0.35)   // debounce steppers so we don't rebuild displays per click
+        let slotsMismatch = displaySlots.count != settings.screenCount
+            || displaySlots.contains(where: \.isMacMain) != settings.includeMacScreen
+            || displaySlots.first(where: \.isMacMain)?.index != settings.macSlot
+        let macEcoCapMismatch = captures.contains { c in
+            guard let slot = displaySlots.first(where: { $0.id == c.displayID }), slot.isMacMain else { return false }
+            return c.ecoBuiltIn != (!settings.hiDPI && CGDisplayIsBuiltin(slot.id) != 0)
+        }
+        if settings.displaySignature != virtualDisplays.signature || slotsMismatch || macEcoCapMismatch {
+            scheduleReconcile(after: 0.25)   // debounce steppers so we don't rebuild displays per click
         } else {
             arrangeIfNeeded(glasses: glassesDisplayID)
+            if let w = window, !glassesOff, compositor?.isRunning == true {
+                compositor?.start(fps: effectiveRenderFPS(for: w.screen))
+            }
         }
     }
 
@@ -1058,13 +1391,13 @@ final class AppController: ObservableObject {
             return
         }
         let out = compositor.output
-        let homeIndex = requested ?? out.gazeIndex ?? virtualDisplays.screens.first?.index ?? 0
+        let homeIndex = requested ?? out.gazeIndex ?? displaySlots.first?.index ?? 0
         let width = Float(settings.screenWidthDegrees)
         var screens: [TrackingSession.Screen] = []
-        for vs in virtualDisplays.screens {
-            guard let ns = DisplayConfigurator.screen(for: vs.id), let p = layout.panels.first(where: { $0.index == vs.index }) else { continue }
+        for slot in displaySlots {
+            guard let ns = DisplayConfigurator.screen(for: slot.id), let p = layout.panels.first(where: { $0.index == slot.index }) else { continue }
             let aspect = Float(ns.frame.height / max(ns.frame.width, 1))
-            screens.append(TrackingSession.Screen(index: vs.index, yaw: SpatialMath.degrees(p.yaw), pitch: SpatialMath.degrees(p.pitch),
+            screens.append(TrackingSession.Screen(index: slot.index, yaw: SpatialMath.degrees(p.yaw), pitch: SpatialMath.degrees(p.pitch),
                                                   width: width, height: width * aspect, window: SessionWindow(screen: ns)))
         }
         guard !screens.isEmpty else { return }
@@ -1124,19 +1457,35 @@ final class AppController: ObservableObject {
         guard !layout.panels.isEmpty else { return }
         let gazeBased = settings.trackingMode == .anchored || settings.trackingMode == .smart
         let current = gazeBased ? (lastGaze ?? centerPanelIndex()) : focusIndex
-        focus(screen: min(max(current + delta, 0), layout.panels.count - 1))
+        selectScreen(min(max(current + delta, 0), layout.panels.count - 1))
     }
 
-    /// Bring a screen in front of you and put the cursor on it.
-    func focus(screen target: Int) {
-        guard layout.panels.indices.contains(target) else { return }
+    /// Unified explicit screen selection (chips, LayoutMap tap, ⌃⌥1–3, ⌃⌥←/→):
+    /// centers the panel, warps cursor onto it, wakes Idle-Save immediately, and transfers keyboard focus.
+    func selectScreen(_ target: Int) {
+        guard layout.panels.indices.contains(target) else {
+            hud("Screen \(target + 1) isn't available")
+            return
+        }
         focusIndex = target
         compositor?.send(.focus(panel: target, moveAnchor: settings.trackingMode != .headLocked))
-        if let id = virtualDisplays.screens.first(where: { $0.index == target })?.id {
-            cursor.moveCursor(toScreen: id, now: CACurrentMediaTime())
-            if settings.keyboardFollowsGaze { windows.focus(screen: target, displayID: id) }
+        if let slot = displaySlots.first(where: { $0.index == target }) {
+            cursor.moveCursor(toScreen: slot.id, now: CACurrentMediaTime())
+            cursorVisible = true
+            compositor?.setCursorMode(system: settings.useSystemCursor, visible: !settings.useSystemCursor)
+            compositor?.setCursorScreen(target)
+            compositor?.wake()
+            windows.focus(screen: target, displayID: slot.id, explicit: true)
+            hud(slot.isMacMain ? "Screen \(target + 1) · Mac" : "Screen \(target + 1)")
+        } else {
+            compositor?.wake()
+            hud("Screen \(target + 1)")
         }
-        hud("Screen \(target + 1)")
+    }
+
+    /// Backwards-compatible alias for explicit screen selection.
+    func focus(screen target: Int) {
+        selectScreen(target)
     }
 
     func zoom(_ delta: Double) {
@@ -1201,31 +1550,31 @@ final class AppController: ObservableObject {
         case .toggleGazeCursor:
             settings.cursorFollowsGaze.toggle()
             hud(settings.cursorFollowsGaze ? "Cursor follows gaze: on" : "Cursor follows gaze: off")
+        case .selectScreen1, .selectScreen2, .selectScreen3:
+            if let i = a.screenIndex { selectScreen(i) }
         }
     }
 
     private func centerPanelIndex() -> Int {
-        layout.nearest(direction: SIMD3(0, 0, -1)) ?? 0
+        if let mac = displaySlots.first(where: \.isMacMain) { return mac.index }
+        return layout.nearest(direction: SIMD3(0, 0, -1)) ?? 0
     }
 
     private var cursorSignature = ""
     private var cursorVisible = true
 
-    private func updateCursorImage() {
-        guard let compositor, let cursor = NSCursor.currentSystem else { return }
-        let img = cursor.image
-        var rect = CGRect(origin: .zero, size: CGSize(width: img.size.width * 2, height: img.size.height * 2))
-        guard let cg = img.cgImage(forProposedRect: &rect, context: nil, hints: nil) else { return }
-        // Cheap change detection: size, hotspot, and a sample of the pixels.
-        var sample = 0
-        if let data = cg.dataProvider?.data, let p = CFDataGetBytePtr(data) {
-            let n = CFDataGetLength(data)
-            for i in stride(from: 0, to: n, by: max(1, n / 64)) { sample = sample &* 31 &+ Int(p[i]) }
-        }
-        let sig = "\(img.size)-\(cursor.hotSpot)-\(cg.width)-\(sample)"
-        guard sig != cursorSignature else { return }
-        cursorSignature = sig
-        compositor.setCursorImage(cg, hotSpot: cursor.hotSpot, size: img.size)
+    private func updateCursorImage(now: Double, moved: Bool) {
+        guard let compositor, !settings.useSystemCursor else { return }
+        let force = cursorSignature.isEmpty
+        guard cursorVisible || force else { return }
+        let seed = Self.cursorSeedFn?()
+        let age = now - lastCursorCheck
+        guard force || age > 5.0 || (seed != nil ? seed != lastCursorSeed : age > (moved ? 0.1 : 1.0)) else { return }
+        lastCursorSeed = seed
+        lastCursorCheck = now
+        guard let c = CursorImage.current() else { return }
+        cursorSignature = "\(c.size)-\(c.hotSpot)-\(c.image.width)x\(c.image.height)"
+        compositor.setCursor(c)
     }
 
     // MARK: Display stability
@@ -1312,9 +1661,78 @@ final class AppController: ObservableObject {
 
     private func startUITimer() {
         guard uiTimer == nil else { return }
-        let t = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] _ in self?.tick() }
-        RunLoop.main.add(t, forMode: .common)   // keeps running while sliders are dragged
+        activeUntil = CACurrentMediaTime() + 1.0
+        setTickRate(.active)
+    }
+
+    private func stopUITimer() {
+        uiTimer?.invalidate()
+        uiTimer = nil
+        disarmWakeMonitor()
+    }
+
+    private func disarmWakeMonitor() {
+        wakeMonitors.forEach(NSEvent.removeMonitor)
+        wakeMonitors.removeAll()
+    }
+
+    /// Arms BOTH Global + Local pointer monitors whenever the compositor parks OR the main timer
+    /// drops to `.idle`/`.paused`. Disarmed on the very first event so continuous mouse movement
+    /// never causes an event-monitor storm.
+    private func armWakeMonitors() {
+        if wakeMonitors.isEmpty {
+            let mask: NSEvent.EventTypeMask = [
+                .mouseMoved, .leftMouseDown, .leftMouseDragged,
+                .rightMouseDown, .rightMouseDragged,
+                .otherMouseDown, .otherMouseDragged, .scrollWheel,
+            ]
+            let fire: () -> Void = { [weak self] in
+                self?.compositor?.wake()   // synchronous wake on the render runloop
+                DispatchQueue.main.async { self?.pointerWoke() }
+            }
+            NSApp.keyWindow?.acceptsMouseMovedEvents = true
+            wakeMonitors = [
+                NSEvent.addGlobalMonitorForEvents(matching: mask) { _ in fire() },
+                NSEvent.addLocalMonitorForEvents(matching: mask) { fire(); return $0 },
+            ].compactMap { $0 }
+        }
+        compositor?.wakeIfPointerMoved()   // closes any race gap between park and monitor install
+    }
+
+    private func pointerWoke() {
+        disarmWakeMonitor()
+        guard uiTimer != nil else { return }
+        if tickRate == .idle || tickRate == .paused { wakeUI() } else { tick() }
+    }
+
+    private func setTickRate(_ r: TickRate) {
+        guard r != tickRate || uiTimer == nil else { return }
+        tickRate = r
+        uiTimer?.invalidate()
+        let t = Timer(timeInterval: r.interval, repeats: true) { [weak self] _ in self?.tick() }
+        t.tolerance = r.tolerance
+        RunLoop.main.add(t, forMode: .common)
         uiTimer = t
+        if r == .idle || r == .paused {
+            armWakeMonitors()
+        } else if compositor?.isParked != true {
+            disarmWakeMonitor()
+        }
+    }
+
+    func wakeUI() {
+        guard uiTimer != nil else { return }
+        activeUntil = CACurrentMediaTime() + 1.0
+        if tickRate == .idle || tickRate == .paused {
+            setTickRate(.active)
+            tick()
+        }
+    }
+
+    private func desiredTickRate(now: Double, moving: Bool, running: Bool) -> TickRate {
+        if calibration != nil || (moving && cursor.nearGuard) { return .fast }
+        if moving || cursor.isDwelling || uiVisible { activeUntil = now + 1.0 }
+        return now < activeUntil ? .active : (running && !glassesOff ? .idle : .paused)
     }
 
     private func hud(_ text: String) {
@@ -1322,18 +1740,16 @@ final class AppController: ObservableObject {
         window?.hostView.showHUD(text)
     }
 
-    // MARK: Main-thread tick (cursor, UI readouts, tracking notices)
+    // MARK: Main-thread tick (adaptive 60/30/5/1 Hz — cursor, 3-tier capture, zero-cost UI when hidden)
 
-    /// 60 Hz on the main thread: cursor guard + gaze-follow, and publishing what the compositor
-    /// reports. Rendering itself never waits for this.
     private func tick() {
         guard let compositor else { return }
         let out = compositor.output
         let now = CACurrentMediaTime()
+        if now - lastTickAt > 0.6 { watchdogArmedAt = now }
+        lastTickAt = now
         lastGaze = out.gaze
-        let screens = virtualDisplays.screens.map { (index: $0.index, id: $0.id) }
-        // Gaze only while drawing: a paused compositor's last gaze must not move the pointer or focus.
-        // (Not during calibration: following your gaze would move the pointer and keyboard focus.)
+        let screens = slotScreenList
         let cursorIndex = cursor.tick(now: now, screens: screens,
                                       gazeIndex: compositor.isRunning && !glassesOff && calibration == nil ? out.gaze : nil)
         if let cal = calibration {
@@ -1343,67 +1759,104 @@ final class AppController: ObservableObject {
             }
         }
         compositor.setCursorScreen(cursorIndex)
+        if compositor.isParked { armWakeMonitors() }
 
-        if live.gazeScreen != out.gaze { live.gazeScreen = out.gaze }
-        if live.cursorScreen != cursorIndex { live.cursorScreen = cursorIndex }
-        if simd_length(out.viewYawPitch - live.viewYawPitch) > SpatialMath.radians(0.3) { live.viewYawPitch = out.viewYawPitch }
-        if abs(out.fps - live.renderFPS) > 0.5 { live.renderFPS = out.fps }
-        if live.sideBySide != out.sideBySide { live.sideBySide = out.sideBySide }
-        // Every couple of seconds: does each screen really run the mode the settings ask for (e.g. HiDPI
-        // after switching it back on)? If not, set it again.
-        if tickCount % 120 == 60, displaysStableFor > 2, !virtualDisplays.screens.isEmpty,
+        let sinceMove = PointerActivity.secondsSinceLast()
+        let sinceKey = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .keyDown)
+        let mouseMoving = sinceMove < 0.5 || NSEvent.pressedMouseButtons != 0 || PointerActivity.buttonsDown
+        setTickRate(desiredTickRate(now: now, moving: mouseMoving, running: compositor.isRunning))
+
+        // Update non-published raw telemetry at 1 Hz; publish to SwiftUI ONLY while UI is visible.
+        let statsDue = everyStats.due(now)
+        if statsDue {
+            let gpuMs = renderer?.lastGPUMs ?? 0
+            let budget = power.budget
+            let panelHz = out.sideBySide ? 60 : effectiveRenderFPS(for: window?.screen)
+            rawEco = EcoStats(
+                refreshHz: panelHz,
+                presentedFPS: out.presentedFPS,
+                idlePercent: out.idlePercent,
+                captureCap: budget.gazedFPS,
+                gpuMs: (gpuMs * 20).rounded() / 20,
+                lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled,
+                thermal: budget.look.label
+            )
+            let capturing = captures.filter { $0.status == .running }.count
+            if capturing != capturingCount { capturingCount = capturing }
+            updateTrackingHealth(tracking: out.tracking)
+            if live.sideBySide != out.sideBySide { live.sideBySide = out.sideBySide }
+        }
+        if uiVisible {
+            if everyLive.due(now) {
+                if live.gazeScreen != out.gaze { live.gazeScreen = out.gaze }
+                if live.cursorScreen != cursorIndex { live.cursorScreen = cursorIndex }
+                if simd_length(out.viewYawPitch - live.viewYawPitch) > SpatialMath.radians(0.3) { live.viewYawPitch = out.viewYawPitch }
+            }
+            if statsDue {
+                if abs(out.fps - live.renderFPS) > 0.5 { live.renderFPS = out.fps }
+                let rate = hid.sampleRate
+                if abs(rate - live.imuRate) > 5 { live.imuRate = rate }
+                if abs(rawEco.gpuMs - live.gpuFrameMs) > 0.04 { live.gpuFrameMs = rawEco.gpuMs }
+                if eco.stats != rawEco { eco.stats = rawEco }
+            }
+        }
+
+        if everyMode.due(now), displaysStableFor > 2, !virtualDisplays.screens.isEmpty,
            virtualDisplays.screens.contains(where: { s in
                VirtualDisplayManager.pixelSize(of: s.id).map { Int($0.width) != Int(s.pixelSize.width) } ?? false
            }) {
             Log.info("A glasses screen isn't in its intended mode; setting it again")
             virtualDisplays.enforceModes()
         }
-        // Capture screens near your view at full rate, the rest at a trickle (1 s grace after leaving),
-        // and always at the screen's real pixel size (checked once a second).
+
+        // 3-tier gaze-aware ScreenCaptureKit rate (gazed / peripheral / off-screen) + macOS 26/27 watchdog.
+        let checkSize = everySize.due(now)
+        let checkHealth = everyHealth.due(now)
+        let throttle = effectiveCaptureThrottle
+        let budget = power.budget
         for c in captures {
-            if tickCount % 60 == 30, let px = VirtualDisplayManager.pixelSize(of: c.displayID) {
+            if checkSize, let px = VirtualDisplayManager.pixelSize(of: c.displayID) {
                 c.matchSize(CGSize(width: (px.width * captureScale).rounded(), height: (px.height * captureScale).rounded()))
             }
-            if !out.tracking || out.nearView.contains(c.index) || !captureThrottle { lastNearView[c.index] = now }
-            c.setActive(now - (lastNearView[c.index] ?? now) < 1)
-        }
-        let rate = hid.sampleRate
-        if abs(rate - live.imuRate) > 5 { live.imuRate = rate }
-        let capturing = captures.filter { $0.status == .running }.count
-        if capturing != capturingCount { capturingCount = capturing }
-        updateTrackingHealth(tracking: out.tracking)
+            if checkHealth { c.checkHealth(now: now) }
+            let isGazed = !out.tracking || out.gaze == c.index || cursorIndex == c.index || !throttle
+            if isGazed { lastGazedAt[c.index] = now; lastNearView[c.index] = now }
+            else if out.nearView.contains(c.index) { lastNearView[c.index] = now }
 
-        // Keyboard focus follows your eyes, but only once you've settled on the screen (0.5 s) and
-        // aren't mid-typing (1 s since the last key), so a glance never steals your keystrokes.
+            let desiredFPS: Int
+            if !throttle || now - (lastGazedAt[c.index] ?? 0) < 0.6 {
+                desiredFPS = budget.gazedFPS
+            } else if now - (lastNearView[c.index] ?? 0) < 0.8 {
+                desiredFPS = budget.peripheralFPS
+            } else {
+                desiredFPS = budget.offscreenFPS
+            }
+            c.setTargetFPS(desiredFPS)
+        }
+
+        // Keyboard focus follows your eyes, once settled (0.5 s) and not mid-typing (1 s).
         if let pf = pendingFocus {
             if cursorIndex != pf.screen || !settings.keyboardFollowsGaze {
                 pendingFocus = nil
-            } else if now - pf.since >= 0.5,
-                      CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .keyDown) >= 1.0 {
+            } else if now - pf.since >= 0.5, sinceKey >= 1.0 {
                 windows.focus(screen: pf.screen, displayID: pf.display)
                 pendingFocus = nil
             }
         }
 
-        // Cursor for the live 120 Hz overlay: current shape (20×/s) and macOS-style hide-while-typing
-        // (hidden after a keypress until the mouse moves again).
-        let sinceMove = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .mouseMoved)
-        // The shape changes as the pointer moves over things; otherwise only rarely (busy spinner).
-        if tickCount % (sinceMove < 0.5 ? 3 : 30) == 0 { updateCursorImage() }
-        let sinceKey = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .keyDown)
-        let visible = sinceMove < sinceKey
-        if visible != cursorVisible { cursorVisible = visible; compositor.setCursorVisible(visible) }
+        // Live 120 Hz cursor visibility (click/drag/scroll/warp aware) + OS cursor failsafe mode.
+        let sysCursor = settings.useSystemCursor
+        let visible = !sysCursor && CursorPolicy.isVisible(lastWarp: cursor.lastWarpAt, now: now)
+        if visible != cursorVisible { cursorVisible = visible }
+        compositor.setCursorMode(system: sysCursor, visible: visible)
+        updateCursorImage(now: now, moved: mouseMoving)
 
-        // Watchdog: the picture in the glasses stopped updating. Record where every thread is (so the
-        // cause can be found) and start a fresh renderer instead of leaving the glasses frozen.
-        // Time spent paused on purpose (glasses off, renderer stopped) isn't a stall: the clock
-        // starts again when rendering resumes (it once restarted the renderer as you put them on).
+        // Watchdog: recover if renderer stops updating while visible.
         if glassesOff || !compositor.isRunning || window?.isVisible != true { watchdogArmedAt = now }
         if !glassesOff, let w = window, w.isVisible, compositor.isRunning, out.lastFrameAt > 0,
            let gid = glassesDisplayID, CGDisplayIsAsleep(gid) == 0,
            now - max(out.lastFrameAt, watchdogArmedAt) > 1.5, now - lastStallRecovery > 10 {
             lastStallRecovery = now
-            // Stalled time counts from when frames were due (not across a deliberate pause).
             Log.error(String(format: "Renderer stalled (no frame for %.1f s): sampling threads, then restarting it",
                              now - max(out.lastFrameAt, watchdogArmedAt)))
             let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/XRealDesk")
@@ -1413,7 +1866,6 @@ final class AppController: ObservableObject {
             sample.executableURL = URL(fileURLWithPath: "/usr/bin/sample")
             sample.arguments = ["\(getpid())", "1", "-mayDie", "-file", dir.appendingPathComponent("stall-\(f.string(from: Date())).txt").path]
             try? sample.run()
-            // Keep only the newest three reports.
             let old = ((try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? [])
                 .filter { $0.hasPrefix("stall-") }.sorted().dropLast(3)
             old.forEach { try? FileManager.default.removeItem(at: dir.appendingPathComponent($0)) }
@@ -1424,19 +1876,17 @@ final class AppController: ObservableObject {
             lastResync = now
             compositor.clearResyncRequest()
             compositor.stop()
-            compositor.start(fps: w.screen?.maximumFramesPerSecond ?? 120)
+            compositor.start(fps: effectiveRenderFPS(for: w.screen))
         }
 
-        // Self-healing: if frames stay well below the glasses' refresh rate for 10 s (e.g. the
-        // display link got tied to the wrong screen), re-sync the renderer. Not sooner and at most
-        // once a minute: a busy Mac (a big compile) also lowers the rate for a while, and each
-        // restart costs frames of its own.
-        if tickCount % 60 == 0, !glassesOff, let w = window, w.isVisible, let target = w.screen?.maximumFramesPerSecond, target > 0, out.fps > 0 {
-            if out.fps < Double(target) * 0.85 {
+        if everyFPS.due(now), !glassesOff, let w = window, w.isVisible {
+            let target = effectiveRenderFPS(for: w.screen)
+            // Ignore low fps when Adaptive Idle-Save is intentionally pausing frames.
+            if target > 0, out.fps > 0, out.idlePercent < 50, out.fps < Double(target) * 0.85 {
                 slowSeconds += 1
                 if slowSeconds >= 10, now - lastResync > 60 {
                     lastResync = now
-                    Log.info(String(format: "Rendering at %.0f fps on a %d Hz display; re-syncing", out.fps, target))
+                    Log.info(String(format: "Rendering at %.0f fps (target %d Hz); re-syncing", out.fps, target))
                     slowSeconds = 0
                     compositor.stop()
                     compositor.start(fps: target)
@@ -1446,19 +1896,12 @@ final class AppController: ObservableObject {
             }
         }
 
-        if tickCount % 120 == 0 { checkArrangement() }   // every 2 s
+        if everyArrange.due(now) { checkArrangement() }
 
         tickCount += 1
-        let screensUp = !virtualDisplays.screens.isEmpty && glassesDisplayID != nil || preview
-        // Window lists are expensive and go through WindowServer (which also puts our frames on
-        // the glasses), so only look after something that can change them: a click (focus, the end
-        // of a drag), a modifier key (⌘-Tab, ⌘-`, window-manager shortcuts) or another app coming
-        // forward. Plus a slow safety net.
-        // Never while typing (a big window list held WindowServer for up to 250 ms: keystrokes lagged,
-        // and modifier keys used to trigger it), and the full list only when the cheap on-screen
-        // list shows the glasses' windows actually changed.
-        let typing = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .keyDown) < 1.5
-        if screensUp, tickCount % 15 == 0, !typing {                                             // check 4×/s
+        let screensUp = !displaySlots.isEmpty && glassesDisplayID != nil || preview
+        let typing = sinceKey < 1.5
+        if screensUp, everyWindowCheck.due(now), !typing {
             let front = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
             let since = now - lastWindowLook
             let changed = front != lastFrontPID
@@ -1466,20 +1909,22 @@ final class AppController: ObservableObject {
             if changed || since > 60 {
                 lastWindowLook = now
                 lastFrontPID = front
+                // Track keyboard focus across ALL slots (Mac + virtual), but snapshot/remember
+                // window positions ONLY for virtual displays so Mac windows are never touched.
                 let windowsChanged = windows.noteFocus(screens: screens)
-                if settings.windowMemory, windowsChanged || since > 60 || needsWindowSnapshot,
+                if settings.windowMemory, !virtualDisplays.screens.isEmpty,
+                   windowsChanged || since > 60 || needsWindowSnapshot,
                    lastRestoreAt.map({ Date().timeIntervalSince($0) > 30 }) ?? true {
                     needsWindowSnapshot = false
-                    windows.snapshot(screens: screens, displaysStableFor: displaysStableFor)
+                    windows.snapshot(screens: virtualScreenList, displaysStableFor: displaysStableFor)
                 }
             }
         }
-        if screensUp, settings.windowMemory, tickCount % 1800 == 0 { windows.save() }             // every 30 s
-        if tickCount % 60 == 0 {
+        if screensUp, settings.windowMemory, !virtualDisplays.screens.isEmpty, everySave.due(now) { windows.save() }
+        if everyTrust.due(now) {
             let trusted = WindowKeeper.isTrusted
             if trusted != accessibilityGranted {
-                accessibilityGranted = trusted
-                if trusted { Log.info("Accessibility granted"); restoreWindows() }
+                refreshAccessibility()
             }
         }
     }
@@ -1496,15 +1941,21 @@ final class AppController: ObservableObject {
         }
     }
 
-    /// Snapshot of everything the render thread needs from settings.
+    /// Snapshot of everything the render thread needs from settings (with PowerGovernor applied).
     private func compositorConfig() -> Compositor.Config {
+        let thermal = power.budget.look
+        let effectiveSupersample = min(Float(settings.renderScale), thermal.supersampleCap)
+        let effectiveSubpixel = thermal.allowSubpixel ? settings.subpixel : 0
+        let effectiveSharpen = min(Float(settings.sharpen), thermal.sharpenCap)
+        let useEcoShader = settings.ecoShader || thermal.forceEcoShader
         var c = Compositor.Config()
         c.layout = layout
-        c.style = Renderer.Style(sharpen: Float(settings.sharpen), cornerRadius: Float(settings.cornerRadius),
-                                 supersample: Float(settings.renderScale), lensCorrection: settings.lensCorrection,
-                                 sharpDownsample: sharpDownsample, subpixel: settings.subpixel,
+        c.style = Renderer.Style(sharpen: effectiveSharpen, cornerRadius: Float(settings.cornerRadius),
+                                 supersample: effectiveSupersample, lensCorrection: settings.lensCorrection,
+                                 sharpDownsample: sharpDownsample, subpixel: effectiveSubpixel,
                                  subpixelStrength: Float(settings.subpixelStrength), white: settings.whitePoint,
-                                 scanDirection: Float(settings.scanOut), direct: directRender)
+                                 scanDirection: Float(settings.scanOut), direct: directRender,
+                                 ecoShader: useEcoShader)
         c.mode = settings.trackingMode
         c.predictionSeconds = settings.predictionMs / 1000
         c.stabilityRadians = SpatialMath.radians(Float(settings.stabilityDegrees))
@@ -1517,6 +1968,7 @@ final class AppController: ObservableObject {
         c.rollRadians = SpatialMath.radians(Float(settings.rollDegrees))
         c.flat3D = !stereoDepth
         c.neckModel = settings.neckModel
+        c.adaptiveIdleSave = settings.adaptiveIdleSave
         c.lateStart = lateStart
         c.scanScale = scanScale
         c.presentDelay = presentDelay
@@ -1529,7 +1981,7 @@ final class AppController: ObservableObject {
     private func pushConfig() { compositor?.update(compositorConfig()) }
 
     private func pushCaptures() {
-        compositor?.setScreens(virtualScreenList)
+        compositor?.setScreens(slotScreenList)
         compositor?.setCaptures(Dictionary(captures.map { ($0.index, $0) }, uniquingKeysWith: { _, b in b }))
     }
 

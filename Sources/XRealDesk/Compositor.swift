@@ -47,6 +47,8 @@ final class Compositor: NSObject, CAMetalDisplayLinkDelegate, @unchecked Sendabl
         /// Flat pictures (2D, or the same picture in both eyes) also get the neck model, scaled to
         /// where the eyes converge on them (the displays' factory convergence, ~3.6 m).
         var neckModel = true
+        /// Pause CAMetalDisplayLink when completely still for >= 250 ms; wake on IMU/capture/UI.
+        var adaptiveIdleSave = true
         var preview = false
         var version = 0
     }
@@ -73,6 +75,9 @@ final class Compositor: NSObject, CAMetalDisplayLinkDelegate, @unchecked Sendabl
         var viewYawPitch = SIMD2<Float>(0, 0)
         var tracking = false
         var fps: Double = 0
+        /// Actual presented frames/s and idle-skip % over the last 1 s window (for EcoTelemetry).
+        var presentedFPS: Int = 0
+        var idlePercent: Int = 0
         /// When the render thread last ran a frame (for the stall watchdog).
         var lastFrameAt: CFTimeInterval = 0
         /// The display link is pacing wrong; the main thread should restart it.
@@ -90,6 +95,32 @@ final class Compositor: NSObject, CAMetalDisplayLinkDelegate, @unchecked Sendabl
     private let renderer: Renderer
     private let layer: CAMetalLayer
     private let hid: GlassesHIDService
+    /// Called on the main queue when gaze or `nearView` changes (wakes adaptive main-thread timer).
+    var onAttentionChange: (() -> Void)?
+    /// Called on the main queue right after the display link parks for Adaptive Idle-Save.
+    var onPark: (() -> Void)?
+
+    private struct MapKey: Equatable {
+        var us: Int; var vs: Int
+        var first: SIMD2<Float>; var last: SIMD2<Float>; var res: SIMD2<Float>
+    }
+    private struct ParkState {
+        var rl: CFRunLoop
+        var q: simd_quatf
+        var at: CFTimeInterval
+        var loc: CGPoint?
+        var seq: UInt64
+    }
+    private struct WakeGuard {
+        var parked: ParkState?
+        var wakeSeq: UInt64 = 0
+    }
+    private let parkLock = OSAllocatedUnfairLock<WakeGuard>(uncheckedState: WakeGuard())
+    private var parkHoldUntil: CFTimeInterval = 0   // render thread only
+    private var cursorPixels: CFData?               // main thread only
+    private var renderLink: CAMetalDisplayLink?
+    private var prevGaze: Int?
+    private var prevNearView: Set<Int> = []
 
     private let configLock = OSAllocatedUnfairLock(uncheckedState: Config())
     private let commandLock = OSAllocatedUnfairLock<[Command]>(uncheckedState: [])
@@ -138,10 +169,12 @@ final class Compositor: NSObject, CAMetalDisplayLinkDelegate, @unchecked Sendabl
     private var lastFrameTime: CFTimeInterval = 0
     private var pendingSnapshot: URL?
     private var frameCount = 0
+    private var renderedInWindow = 0
     private var fpsWindowStart: CFTimeInterval = 0
     private var statsSeconds = 0
     private var smart = SmartFollow()
-    private var installedMapKey: String?
+    private var installedMapKey: MapKey?
+    private var mapSerial = 0
     private var lastStereo = false
     private var lastCallbackAt: CFTimeInterval = 0
     private var lastCallbackCPUMs = 0.0
@@ -176,20 +209,29 @@ final class Compositor: NSObject, CAMetalDisplayLinkDelegate, @unchecked Sendabl
             if self?.traceUntil ?? 0 > 0 { trace.withLock { $0.append((target, actual)) } }
         }
     }
-    // Just-in-time frames (render thread).
-    private var jitGPU = [Double](repeating: 0.004, count: 240), jitIndex = 0, jitGPUp98 = 0.004
+    // Just-in-time frames (render thread): separated GPU p98 for [still, turning] + smooth ramp
+    // so stationary frames skip `mach_wait_until` (-120 wakeups/s) while turns keep tight prediction.
+    private var jitQ = SIMD2<Double>(0.004, 0.002)
+    private var jitClass = 0, jitClassAge = 0
+    private var lateRamp = 0.0
     private var jitBackoff = 0.0, lastLateWait = 0.0, lateWaitSum = 0.0
     private var lastGPUSeen = 0.0
 
-    /// Precise sleep on the real-time render thread (mach clock, same as CACurrentMediaTime).
-    private static func wait(until t: CFTimeInterval) {
+    private static let machPerSec: Double = {
         var tb = mach_timebase_info_data_t()
         mach_timebase_info(&tb)
-        mach_wait_until(UInt64(t * 1e9 * Double(tb.denom) / Double(tb.numer)))
+        return 1e9 * Double(tb.denom) / Double(tb.numer)
+    }()
+
+    /// Precise sleep on the real-time render thread (mach clock, same as CACurrentMediaTime).
+    private static func wait(until t: CFTimeInterval) {
+        mach_wait_until(UInt64(t * machPerSec))
     }
     private var scanRotation = SIMD3<Float>(repeating: 0)
-    private var lastDrawnKey: [Double] = []
+    private var keyNow: [Double] = []
+    private var keyDrawn: [Double] = []
     private var unchangedFrames = 0
+    private var unchangedStreak = 0
     private var shownSeq: [Int: UInt64] = [:]
     private var unshownCaptures: [Int: Int] = [:]
     private var captureToGlassesSum: [Int: Double] = [:]
@@ -231,15 +273,99 @@ final class Compositor: NSObject, CAMetalDisplayLinkDelegate, @unchecked Sendabl
             c = config
             c.version = version
         }
+        wake()
     }
-    func send(_ command: Command) { commandLock.withLock { $0.append(command) } }
-    func setCaptures(_ captures: [Int: DisplayCapture]) { capturesLock.withLock { $0 = captures } }
-    func setCursorScreen(_ index: Int?) { cursorLock.withLock { $0 = index } }
-    func setScreens(_ screens: [(index: Int, id: CGDirectDisplayID)]) { screensLock.withLock { $0 = screens } }
+    func send(_ command: Command) { commandLock.withLock { $0.append(command) }; wake() }
+    func setCaptures(_ captures: [Int: DisplayCapture]) { capturesLock.withLock { $0 = captures }; wake() }
+    func setCursorScreen(_ index: Int?) {
+        let changed = cursorLock.withLock { old -> Bool in
+            defer { old = index }
+            return old != index
+        }
+        if changed { wake() }
+    }
+    func setScreens(_ screens: [(index: Int, id: CGDirectDisplayID)]) { screensLock.withLock { $0 = screens }; wake() }
     func setCursorImage(_ image: CGImage?, hotSpot: CGPoint, size: CGSize) {
-        cursorStateLock.withLock { $0.image = image; $0.hotSpot = hotSpot; $0.size = size; $0.seq += 1 }
+        cursorStateLock.withLock { $0.image = image; $0.hotSpot = hotSpot; $0.size = size; $0.seq &+= 1 }
+        wake()
     }
-    func setCursorVisible(_ visible: Bool) { cursorStateLock.withLock { $0.visible = visible } }
+    /// Uploads a cursor image only when pixels/hotspot/size genuinely changed (never breaks Idle-Save).
+    func setCursor(_ c: CursorImage) {
+        let px = c.image.dataProvider?.data
+        let same = cursorStateLock.withLock { $0.image != nil && $0.hotSpot == c.hotSpot && $0.size == c.size }
+        if same, let old = cursorPixels, px.map({ CFEqual($0, old) }) ?? true { return }
+        cursorPixels = px
+        cursorStateLock.withLock { $0.image = c.image; $0.hotSpot = c.hotSpot; $0.size = c.size; $0.seq &+= 1 }
+        wake()
+    }
+    func setCursorVisible(_ visible: Bool) {
+        let changed = cursorStateLock.withLock { s -> Bool in
+            guard s.visible != visible else { return false }
+            s.visible = visible
+            return true
+        }
+        if changed { wake() }
+    }
+    /// Coordinates OS native cursor failsafe (`SCStreamConfiguration.showsCursor`) vs 120 Hz Metal overlay.
+    func setCursorMode(system: Bool, visible: Bool) {
+        for c in capturesLock.withLock({ $0 }).values { c.setShowsCursor(system) }
+        setCursorVisible(visible && !system)
+    }
+
+    var isParked: Bool { parkLock.withLockUnchecked { $0.parked != nil } }
+
+    /// Wakes a parked display link if the pointer moved, warped, or received click/scroll input.
+    func wakeIfPointerMoved() {
+        let snapshot = parkLock.withLockUnchecked { g -> (ParkState, UInt64)? in
+            guard let p = g.parked else { return nil }
+            return (p, g.wakeSeq)
+        }
+        guard let (p, seq) = snapshot else { return }
+        let nowLoc = CGEvent(source: nil)?.location
+        let elapsed = max(0, CACurrentMediaTime() - p.at) + 0.25
+        let age = PointerActivity.buttonsDown ? 0 : PointerActivity.secondsSinceLast()
+        let moved = p.loc != nowLoc
+        let shouldWake: Bool
+        if let from = p.loc, let to = nowLoc {
+            shouldWake = IdleWakePolicy.shouldWake(from: from, to: to, elapsed: elapsed,
+                                                   eventAge: age, parkedSeq: p.seq, wakeSeq: seq)
+        } else {
+            shouldWake = moved || p.seq != seq || age < elapsed
+        }
+        if shouldWake { wake() }
+    }
+
+    /// Wakes a parked (idle-paused) display link from any thread (HID motion, capture frame, UI, cursor).
+    func wake(orientation: simd_quatf? = nil, angularSpeed: Float = .infinity) {
+        guard let rl = parkLock.withLockUnchecked({ guardState -> CFRunLoop? in
+            if orientation == nil { guardState.wakeSeq &+= 1 }
+            guard let s = guardState.parked else { return nil }
+            if let q = orientation, angularSpeed < 0.026 {
+                let d = s.q.inverse * q
+                let angle = 2 * atan2(simd_length(d.imag), abs(d.real))
+                if angle < 0.00017 { return nil }   // < 1.5°/s and < 0.01° (~0.5 px): stay parked
+            }
+            guardState.parked = nil
+            return s.rl
+        }) else { return }
+        CFRunLoopPerformBlock(rl, CFRunLoopMode.defaultMode.rawValue) { [weak self] in
+            self?.unpark()
+        }
+        CFRunLoopWakeUp(rl)
+    }
+
+    private func unpark() {
+        parkLock.withLockUnchecked { $0.parked = nil }
+        guard let l = renderLink, l.isPaused else { return }
+        let now = CACurrentMediaTime()
+        unchangedStreak = 0
+        lastTarget = 0; lastCallbackAt = 0; lateRamp = 0
+        pacingWindowStart = now; pacingCallbacks = 0; pacingSlow = 0
+        fpsWindowStart = now; frameCount = 0; renderedInWindow = 0
+        lastFrameTime = now - 1.0 / Double(targetFPS)
+        lastFrameView = nil
+        l.isPaused = false
+    }
     var output: Output { outputLock.withLock { $0 } }
     func clearResyncRequest() { outputLock.withLock { $0.needsResync = false } }
     var isRunning: Bool { current != nil }
@@ -251,7 +377,10 @@ final class Compositor: NSObject, CAMetalDisplayLinkDelegate, @unchecked Sendabl
     func start(fps: Int) {
         let f = Float(min(max(fps, 30), 240))
         if current != nil, f == targetFPS { return }
-        if current != nil { stop() }
+        if current != nil, !stop() {
+            Log.error("Skipping duplicate render thread start while previous render thread is still exiting")
+            return
+        }
         targetFPS = f
         let ctx = RenderThread()
         current = ctx
@@ -261,14 +390,19 @@ final class Compositor: NSObject, CAMetalDisplayLinkDelegate, @unchecked Sendabl
         t.start()
     }
 
-    func stop() {
-        guard let ctx = current else { return }
-        current = nil
+    @discardableResult
+    func stop() -> Bool {
+        guard let ctx = current else { return true }
         ctx.alive.withLock { $0 = false }
         if let rl = ctx.runLoopLock.withLock({ $0 }) { CFRunLoopStop(rl); CFRunLoopWakeUp(rl) }
-        // Wait for the frame in progress: after stop() returns, nothing else touches the renderer's
-        // caches (callers clear them), and no frame is drawn with a stale display link.
-        if ctx.exited.wait(timeout: .now() + 1) == .timedOut { Log.error("Render thread didn't stop within 1 s") }
+        // Wait for the frame in progress: after stop() returns true, nothing else touches the
+        // renderer's caches and no frame is drawn with a stale display link.
+        if ctx.exited.wait(timeout: .now() + 2) == .timedOut {
+            Log.error("Render thread didn't stop within 2 s")
+            return false
+        }
+        current = nil
+        return true
     }
 
     // MARK: Cursor glide
@@ -347,15 +481,30 @@ final class Compositor: NSObject, CAMetalDisplayLinkDelegate, @unchecked Sendabl
         let link = CAMetalDisplayLink(metalLayer: layer)
         link.delegate = self
         link.preferredFrameRateRange = CAFrameRateRange(minimum: targetFPS, maximum: targetFPS, preferred: targetFPS)
-        // macOS shows each frame 3 refreshes after this callback either way (measured: 25 ms at
-        // 120 Hz, 50 ms at 60 Hz, for latency 1 or 2), so the head prediction covers that instead.
         link.preferredFrameLatency = 2
         link.add(to: .current, forMode: .default)
+        renderLink = link
+        // Keep the run loop parked cleanly even when `link.isPaused == true`.
+        let keepAlivePort = NSMachPort()
+        RunLoop.current.add(keepAlivePort, forMode: .default)
         installPresentationFeedback()
-        Log.info("Render thread started")
+        Log.info("Render thread started (\(Int(targetFPS)) Hz)")
         while ctx.isAlive {
             CFRunLoopRunInMode(.defaultMode, 0.25, false)
+            // 4 Hz heartbeat while parked keeps stall watchdog happy and catches any missed pointer wake.
+            if renderLink?.isPaused == true {
+                wakeIfPointerMoved()
+                let now = CACurrentMediaTime()
+                outputLock.withLock { o in
+                    o.lastFrameAt = now
+                    o.presentedFPS = 0
+                    o.idlePercent = 100
+                }
+            }
         }
+        parkLock.withLockUnchecked { $0.parked = nil }
+        renderLink = nil
+        RunLoop.current.remove(keepAlivePort, forMode: .default)
         link.invalidate()
         Log.info("Render thread stopped")
         ctx.exited.signal()
@@ -372,16 +521,17 @@ final class Compositor: NSObject, CAMetalDisplayLinkDelegate, @unchecked Sendabl
     private func frame(presentAt: CFTimeInterval, deadline: CFTimeInterval, drawable: () -> CAMetalDrawable?) {
         frameMutex.lock()
         defer { frameMutex.unlock() }
+        let wakeSeqAtStart = parkLock.withLockUnchecked { $0.wakeSeq }
         let cfg = configLock.withLock { $0 }
         let now = CACurrentMediaTime()
         let dt = Float(lastFrameTime > 0 ? min(now - lastFrameTime, 0.1) : 1.0 / 60)
         lastFrameTime = now
         let layout = cfg.layout
 
-        // Head pose, predicted to when this frame reaches the glasses.
+        let nominal = 1.0 / Double(targetFPS)
+        let viewDt = Float(lastTarget > 0 ? min(max(presentAt - lastTarget, nominal), 0.1) : nominal)
         if lastTarget > 0 {
             let gap = presentAt - lastTarget
-            let nominal = 1.0 / Double(targetFPS)
             if gap > nominal * 1.5 {
                 missedVsyncs += 1
                 if lastLateWait > 0 { jitBackoff = min(jitBackoff + 0.001, 0.004) }   // late-start may be too greedy: back off
@@ -400,7 +550,6 @@ final class Compositor: NSObject, CAMetalDisplayLinkDelegate, @unchecked Sendabl
         // Wrong pacing: callbacks keep coming at half the rate (or less) while arriving with plenty
         // of time to spare, so it isn't us being slow. Seen for ~20 s after launch, when the link
         // attached while the glasses were still switching from mirroring to extended.
-        let nominal = 1.0 / Double(targetFPS)
         pacingCallbacks += 1
         if lastCallbackAt > 0, now - lastCallbackAt > nominal * 1.7, deadline - now > nominal * 0.6 {
             pacingSlow += 1
@@ -431,11 +580,17 @@ final class Compositor: NSObject, CAMetalDisplayLinkDelegate, @unchecked Sendabl
                 sampleNow = CACurrentMediaTime()
                 lastLateWait = sampleNow - now
             }
-        } else if cfg.lateStart {
-            let budget = min(max(jitGPUp98 + 0.0006 + 0.0015 + jitBackoff, 0.0025), 0.008)
-            let wakeAt = deadline - budget
-            if wakeAt - now > 0.0003, wakeAt - now < 0.012 {
-                Compositor.wait(until: wakeAt)
+        } else if cfg.lateStart, unchangedStreak < 3 {
+            let wDeg = hid.pose.map { SpatialMath.degrees(simd_length($0.angularVelocity)) } ?? 0
+            if wDeg > 3 { lateRamp = min(1, lateRamp + 1.0 / 12) }
+            else if wDeg < 1.5 { lateRamp = max(0, lateRamp - 1.0 / 12) }
+            let cls = (wDeg > 20 && pictureMotion > 0.99) ? 1 : 0
+            jitClassAge = cls == jitClass ? jitClassAge + 1 : 0
+            jitClass = cls
+            let budget = min(max(jitQ[cls] + 0.0021 + jitBackoff, 0.0025), 0.008)
+            let delay = (deadline - budget - now) * lateRamp
+            if delay > 0.0005, delay < 0.012 {
+                Compositor.wait(until: now + delay)
                 sampleNow = CACurrentMediaTime()
                 lastLateWait = sampleNow - now
             }
@@ -559,10 +714,13 @@ final class Compositor: NSObject, CAMetalDisplayLinkDelegate, @unchecked Sendabl
         let intrinsics = Renderer.Intrinsics(focal: SIMD2(cal.focalX, cal.focalY), center: center, calibrated: cal.resolution)
         // Install the lens-distortion maps once the factory calibration is known (not in preview).
         // Keyed by the calibration itself, so another headset's map replaces this one.
-        let mapKey: String? = cfg.preview ? nil : cal.distortion.map { "\($0.us.count)x\($0.vs.count)-\($0.xy.first ?? .zero)-\($0.xy.last ?? .zero)-\(cal.resolution)" }
+        let mapKey: MapKey? = cfg.preview ? nil : cal.distortion.map {
+            MapKey(us: $0.us.count, vs: $0.vs.count, first: $0.xy.first ?? .zero, last: $0.xy.last ?? .zero, res: cal.resolution)
+        }
         if mapKey != installedMapKey {
             renderer.setDistortion(average: mapKey != nil ? cal.distortion : nil, left: nil, right: nil, calibrated: cal.resolution)
             installedMapKey = mapKey
+            mapSerial &+= 1
         }
         // Side-by-side 3D (the glasses' button switches the display to 3840x1080): by default the same
         // flat picture in both halves; with depth on (`set depth=1`), one view per eye.
@@ -630,8 +788,9 @@ final class Compositor: NSObject, CAMetalDisplayLinkDelegate, @unchecked Sendabl
         if cursorState.visible, cursorState.image != nil, let loc = CGEvent(source: nil)?.location {
             // Cached bounds: asking WindowServer every frame cost ~20 µs, and up to 5 ms while it's busy.
             for s in screensLock.withLock({ $0 }) {
-                let b = DisplayBoundsCache.bounds(s.id)
-                guard b.contains(loc), b.width > 0, b.height > 0 else { continue }
+                guard let b = DisplayBoundsCache.bounds(s.id),
+                      loc.x >= b.minX, loc.x < b.maxX, loc.y >= b.minY, loc.y < b.maxY,
+                      b.width > 0, b.height > 0 else { continue }
                 let tip = SIMD2(Float((loc.x - b.minX) / b.width), Float((loc.y - b.minY) / b.height))
                 let (panel, uv) = glideCursor(to: s.index, uv: tip, layout: layout, now: now)
                 let hot = SIMD2(Float(cursorState.hotSpot.x / b.width), Float(cursorState.hotSpot.y / b.height))
@@ -651,23 +810,33 @@ final class Compositor: NSObject, CAMetalDisplayLinkDelegate, @unchecked Sendabl
                                       highlight: ring, dim: 1 - (1 - baseDim) * (1 - d),
                                       cursorRect: p.index == cursorPanel ? cursorRect : nil)
         }
-        // Nothing changed since the last drawn frame (head within a tenth of a pixel, same screen
-        // contents, cursor, fades and settings)? Then the glasses already show this frame: skip it.
-        // Typing with a steady head costs no GPU time at all, which leaves the GPU free for the
-        // frames that do change.
-        var key: [Double] = [Double(cfg.version), Double(eyes.count), Double(installedMapKey?.hashValue ?? 0), Double(layer.drawableSize.width),
-                             Double(cursorState.seq), cursorState.visible ? 1 : 0,
-                             (Double(pictureMotion) * 100).rounded()]   // keep drawing until back to fully sharp
+        // Reusable buffer (zero heap allocation at 120 Hz).
+        keyNow.removeAll(keepingCapacity: true)
+        keyNow.append(Double(cfg.version))
+        keyNow.append(Double(eyes.count))
+        keyNow.append(Double(mapSerial))
+        keyNow.append(Double(layer.drawableSize.width))
+        keyNow.append(Double(cursorState.seq))
+        keyNow.append(cursorState.visible ? 1 : 0)
+        keyNow.append((Double(pictureMotion) * 100).rounded())
         for d in draws {
-            key += [Double(d.index), Double(d.frame?.seq ?? 0), Double(d.highlight), (Double(d.dim) * 2048).rounded()]
-            if let r = d.cursorRect { key += [Double(r.x), Double(r.y), Double(r.z), Double(r.w)] }
+            keyNow.append(Double(d.index))
+            keyNow.append(Double(d.frame?.seq ?? 0))
+            keyNow.append(Double(d.highlight))
+            keyNow.append((Double(d.dim) * 2048).rounded())
+            if let r = d.cursorRect {
+                keyNow.append(Double(r.x)); keyNow.append(Double(r.y))
+                keyNow.append(Double(r.z)); keyNow.append(Double(r.w))
+            }
         }
         let viewMoved = lastDrawnView.map { SpatialMath.degrees(($0.inverse * viewRot).angle) > 0.002 } ?? true
-        // How fast the picture moves across the display (the view, after stabilizing): 0 below
-        // 3°/s … 1 above 15°/s. Rises at once, eases back over ~150 ms after you stop.
-        let viewSpeed = lastFrameView.map { SpatialMath.degrees(($0.inverse * viewRot).angle) / max(dt, 1e-3) } ?? 0
+        // Use display-link interval (`viewDt`) and gyro lookahead so the very first moving frame
+        // enters the light 4-tap motion filter without a first-frame stutter.
+        let viewSpeed = lastFrameView.map { SpatialMath.degrees(($0.inverse * viewRot).angle) / max(viewDt, 1e-3) } ?? 0
         lastFrameView = viewRot
-        let motionTarget = min(max((viewSpeed - 3) / 12, 0), 1)
+        let effectiveSpeed = (cfg.mode == .anchored || cfg.mode == .smart) && viewMoved
+            ? max(viewSpeed, SpatialMath.degrees(headSpeed)) : viewSpeed
+        let motionTarget = min(max((effectiveSpeed - 3) / 12, 0), 1)
         pictureMotion = motionTarget > pictureMotion ? motionTarget : pictureMotion + (motionTarget - pictureMotion) * min(1, dt / 0.15)
         // Rolling scan-out: how far the view turns while the display lights the picture top to
         // bottom (one refresh). Only when the view really moves (the stabiliser holds it still for
@@ -683,8 +852,10 @@ final class Compositor: NSObject, CAMetalDisplayLinkDelegate, @unchecked Sendabl
         renderer.presentTarget = presentAt   // lateness is measured against macOS's own schedule
         let ov = overlayLock.withLock { $0 }
         renderer.overlay = (ov.items, ov.hide)
-        key.append(Double(ov.version))
-        if !viewMoved, key == lastDrawnKey, pendingSnapshot == nil {
+        keyNow.append(Double(ov.version))
+        let unchanged = !viewMoved && keyNow == keyDrawn && pendingSnapshot == nil
+        unchangedStreak = unchanged ? unchangedStreak + 1 : 0
+        if unchanged {
             unchangedFrames += 1
         } else if let target = drawable(), renderer.render(drawable: target, eyes: eyes,
                                   layout: layout, panels: draws, style: cfg.style, motion: pictureMotion, scan: scanRotation,
@@ -692,14 +863,16 @@ final class Compositor: NSObject, CAMetalDisplayLinkDelegate, @unchecked Sendabl
             pendingSnapshot = nil
             lastDrawnView = viewRot
             renderedThisFrame = true
-            // Recent GPU frame times for the just-in-time budget (the value of the last finished frame).
+            renderedInWindow += 1
+            // O(1) allocation-free separated p98 tracker for [still, turning].
             let g = renderer.lastGPUMs / 1000
             if g > 0, g != lastGPUSeen {
                 lastGPUSeen = g
-                jitGPU[jitIndex] = g; jitIndex = (jitIndex + 1) % jitGPU.count
-                if jitIndex % 30 == 0 { jitGPUp98 = jitGPU.sorted()[jitGPU.count * 98 / 100] }
+                if jitClassAge >= 4 {
+                    jitQ[jitClass] = min(max(jitQ[jitClass] + (g > jitQ[jitClass] ? 0.98 : -0.02) * 0.0002, 0.0005), 0.008)
+                }
             }
-            lastDrawnKey = key
+            swap(&keyNow, &keyDrawn)
             // Capture → glasses latency for screens showing a new frame.
             for d in draws {
                 guard let f = d.frame, f.seq != shownSeq[d.index] else { continue }
@@ -741,9 +914,16 @@ final class Compositor: NSObject, CAMetalDisplayLinkDelegate, @unchecked Sendabl
         }
         frameCount += 1
         var fps: Double?
+        var presentedWindowFPS: Int?
+        var idleWindowPct: Int?
         if now - fpsWindowStart >= 1 {
-            fps = Double(frameCount) / (now - fpsWindowStart)
+            let elapsed = now - fpsWindowStart
+            fps = Double(frameCount) / elapsed
+            let pFPS = Int((Double(renderedInWindow) / elapsed).rounded())
+            presentedWindowFPS = pFPS
+            idleWindowPct = min(max(Int((100.0 * (1.0 - Double(renderedInWindow) / max(elapsed * Double(targetFPS), 1))).rounded()), 0), 100)
             frameCount = 0
+            renderedInWindow = 0
             fpsWindowStart = now
             statsSeconds += 1
             if statsSeconds % 10 == 0 {
@@ -755,7 +935,7 @@ final class Compositor: NSObject, CAMetalDisplayLinkDelegate, @unchecked Sendabl
                                 gpuTimes.avg, gpuTimes.max, cfg.style.supersample, cfg.style.lensCorrection ? ", lens corrected" : "",
                                 hid.sampleRate, horizonSum / Double(max(horizonN, 1)) * 1000,
                                 presentSum / Double(max(horizonN, 1)) * 1000, deadlineSum / Double(max(horizonN, 1)) * 1000,
-                                lateWaitSum / Double(max(horizonN, 1)) * 1000, jitGPUp98 * 1000, jitBackoff * 1000))
+                                lateWaitSum / Double(max(horizonN, 1)) * 1000, jitQ[jitClass] * 1000, jitBackoff * 1000))
                 horizonSum = 0; horizonN = 0; presentSum = 0; deadlineSum = 0; lateWaitSum = 0
                 var capture: [String] = []
                 for (i, c) in capturesLock.withLock({ $0 }).sorted(by: { $0.key < $1.key }) {
@@ -802,9 +982,42 @@ final class Compositor: NSObject, CAMetalDisplayLinkDelegate, @unchecked Sendabl
         out.tracking = tracking
         out.sideBySide = lastStereo
         if let fps { out.fps = fps }
+        if let presentedWindowFPS { out.presentedFPS = presentedWindowFPS }
+        if let idleWindowPct { out.idlePercent = idleWindowPct }
         out.lastFrameAt = now
         let published = out
         outputLock.withLock { $0 = published }
+
+        if gaze != prevGaze || near != prevNearView {
+            prevGaze = gaze
+            prevNearView = near
+            if let cb = onAttentionChange { DispatchQueue.main.async(execute: cb) }
+        }
+
+        // Adaptive Idle-Save: pause the 120 Hz display link once completely still for >= 1 s
+        // (zero wakeups from DisplayLink; 4 Hz heartbeat + instant wake on IMU / capture / pointer / UI).
+        if cfg.adaptiveIdleSave, !cfg.preview,
+           unchangedStreak >= Int(targetFPS), now >= parkHoldUntil,
+           anchorAnimStart == 0, cursorGlide == nil, traceUntil == 0,
+           !(tracking && needsRecenter),
+           let link = renderLink, !link.isPaused {
+            let loc = CGEvent(source: nil)?.location
+            let idle = PointerActivity.buttonsDown ? 0 : PointerActivity.secondsSinceLast()
+            if idle < 1.0 {
+                parkHoldUntil = now + max(1.0 - idle, 0.1)
+            } else {
+                let rl = CFRunLoopGetCurrent()!
+                let parked = parkLock.withLockUnchecked { g -> Bool in
+                    guard g.wakeSeq == wakeSeqAtStart else { return false }
+                    g.parked = ParkState(rl: rl, q: lastHead, at: now, loc: loc, seq: g.wakeSeq)
+                    return true
+                }
+                if parked {
+                    link.isPaused = true
+                    if let cb = onPark { DispatchQueue.main.async(execute: cb) }
+                }
+            }
+        }
     }
 
     private func runCommands(layout: ScreenLayout, mode: TrackingMode, now: CFTimeInterval) {

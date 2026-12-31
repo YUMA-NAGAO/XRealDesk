@@ -1,9 +1,12 @@
 import AppKit
+import ApplicationServices
 import Combine
 import ScreenCaptureKit
+import Security
 import SwiftUI
+import XRCore
 
-final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDelegate {
     private let preview = CommandLine.arguments.contains("--preview")
     private lazy var app = AppController(preview: preview)
     private var statusItem: NSStatusItem?
@@ -27,6 +30,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         quickMenu.delegate = self
         popover.behavior = .transient
         popover.animates = true
+        popover.delegate = self
+        for n in [NSWindow.didChangeOcclusionStateNotification, NSWindow.willCloseNotification] {
+            NotificationCenter.default.addObserver(forName: n, object: nil, queue: .main) { [weak self] _ in
+                DispatchQueue.main.async { self?.refreshUIVisible() }
+            }
+        }
         popover.contentViewController = NSHostingController(
             rootView: ControlPanel(app: app, settings: app.settings, openSettings: { [weak self] in
                 self?.popover.performClose(nil)
@@ -239,6 +248,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let gaze = item("Cursor Follows Gaze", #selector(toggleGaze))
         gaze.state = app.settings.cursorFollowsGaze ? .on : .off
         menu.addItem(gaze)
+        let perf = NSMenuItem(title: "Performance (\(app.settings.performanceProfile.title))", action: nil, keyEquivalent: "")
+        let perfMenu = NSMenu()
+        for p in PerformanceProfile.allCases {
+            let mi = item(p.title, #selector(applyPerformanceProfile(_:)))
+            mi.representedObject = p.rawValue
+            mi.state = app.settings.performanceProfile == p ? .on : .off
+            perfMenu.addItem(mi)
+        }
+        perfMenu.addItem(.separator())
+        let raw = app.rawEco
+        let thermalInfo = NSMenuItem(title: "Power: \(raw.thermal)" + (raw.gpuMs > 0 ? String(format: " · %.2f ms GPU", raw.gpuMs) : ""), action: nil, keyEquivalent: "")
+        thermalInfo.isEnabled = false
+        perfMenu.addItem(thermalInfo)
+        perf.submenu = perfMenu
+        menu.addItem(perf)
         menu.addItem(.separator())
         menu.addItem(item("Settings…", #selector(showSettingsAction), key: ","))
         menu.addItem(item("Setup Assistant…", #selector(showSetupAction)))
@@ -264,6 +288,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
     @objc private func toggleGaze() { app.settings.cursorFollowsGaze.toggle() }
+    @objc private func applyPerformanceProfile(_ sender: NSMenuItem) {
+        if let raw = sender.representedObject as? String, let p = PerformanceProfile(rawValue: raw) {
+            app.settings.apply(profile: p, includeScreenCount: false)
+        }
+    }
     @objc private func showSettingsAction() { showSettings() }
     @objc private func showSetupAction() { showSetup(nil) }
     @objc private func snapshot() { app.requestSnapshot() }
@@ -334,7 +363,91 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         NSApp.activate(ignoringOtherApps: true)
         settingsWindow?.makeKeyAndOrderFront(nil)
+        refreshUIVisible()
     }
+
+    private func refreshUIVisible() {
+        func seen(_ w: NSWindow?) -> Bool { w.map { $0.isVisible && $0.occlusionState.contains(.visible) } ?? false }
+        app.uiVisible = popover.isShown || seen(panelWindow) || seen(settingsWindow) || seen(setupWindow)
+    }
+
+    func popoverWillShow(_ notification: Notification) { app.uiVisible = true }
+    func popoverDidShow(_ notification: Notification) { refreshUIVisible() }
+    func popoverDidClose(_ notification: Notification) { refreshUIVisible() }
+}
+
+// Quick non-GUI diagnostic report (`XRealDesk --diagnose`) for MacBook Air M1 / macOS 27 checks.
+if CommandLine.arguments.contains("--diagnose") {
+    let hw = HardwareInfo.detect()
+    let thermal = ThermalAdaptation.forState(ProcessInfo.processInfo.thermalState, enabled: true)
+    print("XRealDesk Diagnostic Report")
+    print("  Hardware:          \(hw.summary)")
+    print("  Model ID:          \(hw.modelIdentifier)")
+    print("  Recommended:       \(hw.recommendedProfile.title) (\(hw.recommendedProfile.defaults.refreshRate)Hz, hiDPI=\(hw.recommendedProfile.defaults.hiDPI), quality=\(hw.recommendedProfile.defaults.renderScale), queueDepth=\(hw.recommendedProfile.defaults.captureQueueDepth))")
+    print("  Thermal state:     \(thermal.label)")
+    print("  CGVirtualDisplay:  \(VirtualDisplayManager.isSupportedByOS ? "available" : "UNAVAILABLE")")
+    print("  Screen Recording:  \(CGPreflightScreenCaptureAccess() ? "granted" : "NOT GRANTED")")
+    print("  Accessibility:     \(AXIsProcessTrusted() ? "granted" : "not granted (optional)")")
+    print("  Code CDHash:       \(AXIdentity.currentHashHex)")
+
+    let glasses = DisplayConfigurator.findGlassesDisplay()
+    print("  Glasses display:   \(glasses.map { "\($0) '\(DisplayConfigurator.name(of: $0))' mirrored=\(DisplayConfigurator.isMirrored($0))" } ?? "not detected")")
+
+    let pointer = CGEvent(source: nil)?.location
+    print("  Pointer (CG):      \(pointer.map { String(format: "(%.1f, %.1f)", $0.x, $0.y) } ?? "unavailable")")
+
+    let ids = DisplayConfigurator.onlineDisplays()
+    print("  Online displays:   \(ids.count)")
+    var pointerHits: [String] = []
+    for id in ids {
+        let b = CGDisplayBounds(id)
+        let active = CGDisplayIsActive(id) != 0
+        let kind = CGDisplayIsBuiltin(id) != 0 ? "builtin"
+            : (VirtualDisplayManager.isVirtual(id) ? "virtual" : "external")
+        let vendor = String(format: "0x%04x", CGDisplayVendorNumber(id))
+        let src = CGDisplayMirrorsDisplay(id)
+        let mirror = !DisplayConfigurator.isMirrored(id) ? "none"
+            : (src == kCGNullDirectDisplay ? "source" : "of:\(src)")
+        let modeDesc: String
+        if let m = CGDisplayCopyDisplayMode(id) {
+            let sx = m.width > 0 ? Double(m.pixelWidth) / Double(m.width) : 0
+            let hz = (m.refreshRate.isFinite && m.refreshRate > 0) ? String(format: "%.0fHz", m.refreshRate) : "unknownHz"
+            modeDesc = "\(m.pixelWidth)x\(m.pixelHeight)px (\(String(format: "%.1fx", sx)), \(hz))"
+        } else {
+            modeDesc = "mode=?"
+        }
+        let name = DisplayConfigurator.name(of: id)
+        print("    id=\(id) '\(name)' [\(kind) vendor=\(vendor) active=\(active) bounds=(\(Int(b.minX)),\(Int(b.minY)) \(Int(b.width))x\(Int(b.height))) \(modeDesc) mirror=\(mirror)]")
+        if let p = pointer, active, p.x >= b.minX, p.x < b.maxX, p.y >= b.minY, p.y < b.maxY {
+            pointerHits.append("\(id) '\(name)'")
+        }
+    }
+    print("  Pointer display:   \(pointerHits.isEmpty ? (pointer == nil ? "unknown" : "none") : pointerHits.joined(separator: ", "))")
+
+    // Read current settings directly from UserDefaults without side effects (no register/write).
+    let ud = UserDefaults.standard
+    let rec = hw.recommendedProfile
+    let pd = rec.defaults
+    let includeMac = ud.object(forKey: "includeMacScreen") == nil ? true : ud.bool(forKey: "includeMacScreen")
+    let rawCount = ud.object(forKey: "screenCount") == nil ? pd.screenCount : ud.integer(forKey: "screenCount")
+    let count = min(max(rawCount, 1), Settings.maxScreens)
+    let rows = min(max(ud.object(forKey: "rows") == nil ? 1 : ud.integer(forKey: "rows"), 1), 3)
+    let virtualCount = includeMac ? max(0, count - 1) : count
+    let useSysCursor = ud.object(forKey: "useSystemCursor") == nil ? false : ud.bool(forKey: "useSystemCursor")
+    let idleSave = ud.object(forKey: "adaptiveIdleSave") == nil ? true : ud.bool(forKey: "adaptiveIdleSave")
+    let ecoShader = ud.object(forKey: "ecoShader") == nil ? pd.ecoShader : ud.bool(forKey: "ecoShader")
+    let profile = PerformanceProfile(rawValue: ud.string(forKey: "performanceProfile") ?? "") ?? rec
+    print("  Settings:          includeMacScreen=\(includeMac) screenCount=\(count) virtualCount=\(virtualCount) rows=\(rows) useSystemCursor=\(useSysCursor) adaptiveIdleSave=\(idleSave) ecoShader=\(ecoShader) profile=\(profile.rawValue)")
+
+    let macIdx = Arrangement.macSlot(count: count, rows: rows, includeMacScreen: includeMac)
+    var nextV = 0
+    let plannedSlots = (0..<count).map { i -> String in
+        if i == macIdx { return "\(i + 1):Mac" }
+        nextV += 1
+        return "\(i + 1):V\(nextV)"
+    }
+    print("  Planned slots:     [\(plannedSlots.joined(separator: ", "))]")
+    exit(0)
 }
 
 // Helper mode, run by the app as it quits: wait for it to exit, then set the glasses to mirror the

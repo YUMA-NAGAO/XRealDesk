@@ -12,7 +12,7 @@ import Foundation
 /// disconnects without saying goodbye (quit by the system, crash, update), the host keeps the
 /// screens for 20 s for the next XRealDesk to adopt, then removes them and exits.
 enum DisplayHostProtocol {
-    static let version = 1
+    static let version = 3
     static var socketPath: String {
         let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/XRealDesk")
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -23,6 +23,7 @@ enum DisplayHostProtocol {
         var cmd: String              // hello, sync, enforce, destroy, quit
         var count = 0, width = 0, height = 0, refreshRate = 60
         var hiDPI = false
+        var lowMemoryHeadroom = false
     }
     struct ScreenInfo: Codable {
         var index: Int, id: UInt32
@@ -110,7 +111,8 @@ enum DisplayHost {
         switch req.cmd {
         case "sync":
             let result = manager.sync(count: req.count, resolution: ResolutionPreset(width: req.width, height: req.height),
-                                      hiDPI: req.hiDPI, refreshRate: req.refreshRate)
+                                      hiDPI: req.hiDPI, refreshRate: req.refreshRate,
+                                      lowMemoryHeadroom: req.lowMemoryHeadroom)
             reply.result = "\(result)"
         case "enforce":
             reply.ok = manager.enforceModes()
@@ -157,10 +159,23 @@ final class DisplayHostClient {
     /// Bring the screens in line with the settings (see VirtualDisplayManager.sync). The first sync
     /// of a session reports screens the host already had as `.recreated`, so the app starts
     /// capturing and arranging them, without them ever being removed.
-    func sync(count: Int, resolution: ResolutionPreset, hiDPI: Bool, refreshRate: Int) -> VirtualDisplayManager.SyncResult {
+    func sync(count: Int, resolution: ResolutionPreset, hiDPI: Bool, refreshRate: Int,
+              lowMemoryHeadroom: Bool = false) -> VirtualDisplayManager.SyncResult {
+        let count = max(0, count)
+        if count == 0 {
+            if screens.isEmpty, fd < 0, !FileManager.default.fileExists(atPath: DisplayHostProtocol.socketPath) {
+                signature = ""
+                return .unchanged
+            }
+            let hadScreens = !screens.isEmpty
+            destroyAll()
+            return hadScreens ? .resized : .unchanged
+        }
+        DisplayBoundsCache.invalidate()
+        defer { DisplayBoundsCache.invalidate() }
         var req = DisplayHostProtocol.Request(cmd: "sync")
         req.count = count; req.width = resolution.width; req.height = resolution.height
-        req.hiDPI = hiDPI; req.refreshRate = refreshRate
+        req.hiDPI = hiDPI; req.refreshRate = refreshRate; req.lowMemoryHeadroom = lowMemoryHeadroom
         guard let reply = send(req) else { return .unchanged }
         let firstTime = !adopted
         adopted = true
@@ -176,49 +191,76 @@ final class DisplayHostClient {
         }
     }
 
-    /// Sets each screen to its intended mode (HiDPI "looks like" size with 2x pixels). Done here in
-    /// the app, not in the host: switching modes needs a window-server session, and from the
-    /// background host it silently failed (the screens stayed at 1x after HiDPI was switched back on).
+    /// Sets each screen to its intended mode in a SINGLE CoreGraphics configuration transaction
+    /// (instead of N separate WindowServer reconfigurations) and verifies both width and height.
     @discardableResult
     func enforceModes() -> Bool {
         var allGood = true
+        var pending: [(id: CGDirectDisplayID, index: Int, mode: CGDisplayMode)] = []
+        let opts = [kCGDisplayShowDuplicateLowResolutionModes: kCFBooleanTrue] as CFDictionary
         for s in screens {
-            guard CGDisplayIsOnline(s.id) != 0 else { allGood = false; continue }
-            if let cur = CGDisplayCopyDisplayMode(s.id), cur.width == Int(s.pointSize.width), cur.pixelWidth == Int(s.pixelSize.width) {
+            guard VirtualDisplayManager.isVirtual(s.id), CGDisplayIsBuiltin(s.id) == 0 else {
+                Log.error("DisplayHostClient refusing to enforce mode on non-virtual display \(s.id)")
                 continue
             }
-            let opts = [kCGDisplayShowDuplicateLowResolutionModes: kCFBooleanTrue] as CFDictionary
+            guard CGDisplayIsOnline(s.id) != 0 else { allGood = false; continue }
+            let matches: (CGDisplayMode) -> Bool = {
+                $0.width == Int(s.pointSize.width) && $0.height == Int(s.pointSize.height)
+                    && $0.pixelWidth == Int(s.pixelSize.width) && $0.pixelHeight == Int(s.pixelSize.height)
+            }
+            if let cur = CGDisplayCopyDisplayMode(s.id), matches(cur) { continue }
             let modes = (CGDisplayCopyAllDisplayModes(s.id, opts) as? [CGDisplayMode]) ?? []
-            if let m = modes.first(where: { $0.width == Int(s.pointSize.width) && $0.pixelWidth == Int(s.pixelSize.width) }) {
-                let r = CGDisplaySetDisplayMode(s.id, m, nil)
-                Log.info("Set mode on glasses screen \(s.index + 1): \(m.width)x\(m.height) (\(m.pixelWidth)px) -> \(r.rawValue)")
-                if r != .success { allGood = false }
+            if let m = modes.first(where: matches) {
+                pending.append((s.id, s.index, m))
             } else {
-                allGood = false   // the list can lag right after a mode change: try again
+                allGood = false
             }
         }
-        return allGood
+        guard !pending.isEmpty else { return allGood }
+        DisplayBoundsCache.invalidate()
+        defer { DisplayBoundsCache.invalidate() }
+        var cfg: CGDisplayConfigRef?
+        guard CGBeginDisplayConfiguration(&cfg) == .success, let cfg else { return false }
+        for p in pending {
+            if CGConfigureDisplayWithDisplayMode(cfg, p.id, p.mode, nil) != .success {
+                CGCancelDisplayConfiguration(cfg)
+                return false
+            }
+        }
+        let r = CGCompleteDisplayConfiguration(cfg, .forAppOnly)
+        Log.info("Set modes on \(pending.count) glasses screen(s) in 1 transaction: \(r.rawValue)")
+        return allGood && r == .success
     }
 
-    func destroyAll() { _ = send(.init(cmd: "destroy")) }
+    func destroyAll() {
+        DisplayBoundsCache.invalidate()
+        if fd >= 0 || !screens.isEmpty || FileManager.default.fileExists(atPath: DisplayHostProtocol.socketPath) {
+            _ = send(.init(cmd: "destroy"))
+        }
+        screens.removeAll()
+        signature = ""
+        DisplayBoundsCache.invalidate()
+    }
 
     /// XRealDesk is really quitting: remove the screens now and stop the host.
     func quit() {
-        _ = send(.init(cmd: "quit"))
+        if fd >= 0 || !screens.isEmpty || FileManager.default.fileExists(atPath: DisplayHostProtocol.socketPath) {
+            _ = send(.init(cmd: "quit"))
+        }
         disconnect()
     }
 
     // MARK: Transport
 
     private func send(_ req: DisplayHostProtocol.Request) -> DisplayHostProtocol.Reply? {
-        for attempt in 0..<2 {
+        for attempt in 0..<3 {
             if fd < 0, !ensureHost() { return nil }
             guard var line = try? JSONEncoder().encode(req) else { return nil }
             line.append(0x0A)
             let wrote = line.withUnsafeBytes { write(fd, $0.baseAddress, line.count) }
             if wrote == line.count, let reply = readReply() {
                 if reply.version != DisplayHostProtocol.version {
-                    // A host from an older build: replace it (its screens go away once).
+                    if req.cmd == "quit" { return reply }
                     Log.info("Display host speaks version \(reply.version); restarting it")
                     _ = attempt
                     quit()

@@ -104,6 +104,15 @@ public struct ScreenLayout: Sendable, Equatable {
     ///   - tiltDegrees: raise (+) or lower (−) the whole layout
     public init(count: Int, rows: Int, widthDegrees: Float, aspect: Float, gapDegrees: Float,
                 curve: Float, tiltDegrees: Float = 0, distance: Float = 1.5) {
+        self.init(aspects: Array(repeating: aspect, count: max(count, 0)), referenceAspect: aspect,
+                  rows: rows, widthDegrees: widthDegrees, gapDegrees: gapDegrees,
+                  curve: curve, tiltDegrees: tiltDegrees, distance: distance)
+    }
+
+    /// Mixed-aspect layout: all panels share the same height (`w / referenceAspect`) so 16:10 Mac
+    /// and 16:9 virtual displays align top/bottom with matching pt/m text scale.
+    public init(aspects: [Float], referenceAspect: Float, rows: Int, widthDegrees: Float,
+                gapDegrees: Float, curve: Float, tiltDegrees: Float = 0, distance: Float = 1.5) {
         // Anything a slider, a preset or a corrupted preference could hand us stays in a range that
         // gives real geometry (180° screens have infinite width, aspect 0 infinite height, …).
         func clamp(_ v: Float, _ lo: Float, _ hi: Float, _ fallback: Float) -> Float { v.isFinite ? min(max(v, lo), hi) : fallback }
@@ -111,25 +120,39 @@ public struct ScreenLayout: Sendable, Equatable {
         self.distance = d
         self.tilt = SpatialMath.radians(clamp(tiltDegrees, -85, 85, 0))
         let w = 2 * d * tan(SpatialMath.radians(clamp(widthDegrees, 1, 150, 33)) / 2)
-        let h = w / clamp(aspect, 0.2, 20, 16.0 / 9)
+        let ref = clamp(referenceAspect, 0.2, 20, 16.0 / 9)
+        let h = w / ref
         let gap = d * SpatialMath.radians(clamp(gapDegrees, 0, 30, 1.5))
-        let cells = ScreenLayout.grid(count: max(count, 0), rows: max(rows, 1))
+        let widths = aspects.map { raw -> Float in
+            let a = clamp(raw, 0.2, 20, ref)
+            return a == ref ? w : h * a
+        }
+        let cells = ScreenLayout.grid(count: aspects.count, rows: max(rows, 1))
+        let rowCount = (cells.map(\.row).max() ?? 0) + 1
+        var rowWidths = [[Float]](repeating: [], count: rowCount)
+        for (i, cell) in cells.enumerated() { rowWidths[cell.row].append(widths[i]) }
+        func arc(_ ws: [Float]) -> Float {
+            guard let f = ws.first else { return 0 }
+            let sum = ws.allSatisfy({ $0 == f }) ? Float(ws.count) * f : ws.reduce(0, +)
+            return sum + Float(max(ws.count - 1, 0)) * gap
+        }
         // A row that can't fit around you (e.g. 8 wide screens fully curved) would overlap itself
         // behind your back: open the curve just enough that the widest row spans at most ~340°.
         var c = clamp(curve, 0, 1, 0.6)
-        let widestRow = Float(cells.map(\.colsInRow).max() ?? 0)
-        let rowArc = widestRow * w + max(widestRow - 1, 0) * gap
-        if c > 1e-3, rowArc > 0 { c = min(c, d * 2 * .pi * 0.94 / rowArc) }
+        let widest = rowWidths.map(arc).max() ?? 0
+        if c > 1e-3, widest > 0 { c = min(c, d * 2 * .pi * 0.94 / widest) }
         self.curve = c
-        let rowCount = (cells.map(\.row).max() ?? 0) + 1
         for (i, cell) in cells.enumerated() {
-            let colOffset = Float(cell.col) - Float(cell.colsInRow - 1) / 2   // left → right
-            let rowOffset = Float(cell.row) - Float(rowCount - 1) / 2          // bottom → top
-            let s0 = colOffset * (w + gap)
-            let y0 = rowOffset * (h + gap)
-            let c = point(arc: s0, height: y0)
-            panels.append(Panel(index: i, arcCenter: s0, height: y0, size: SIMD2(w, h), center: c,
-                                yaw: atan2(-c.x, -c.z), pitch: atan2(c.y, simd_length(SIMD2(c.x, c.z)))))
+            let ws = rowWidths[cell.row]
+            let pw = widths[i]
+            let s0: Float = ws.allSatisfy({ $0 == pw })
+                ? (Float(cell.col) - Float(cell.colsInRow - 1) / 2) * (pw + gap)
+                : -arc(ws) / 2 + ws[..<cell.col].reduce(0, +) + Float(cell.col) * gap + pw / 2
+            let y0 = (Float(cell.row) - Float(rowCount - 1) / 2) * (h + gap)
+            let center3 = point(arc: s0, height: y0)
+            panels.append(Panel(index: i, arcCenter: s0, height: y0, size: SIMD2(pw, h), center: center3,
+                                yaw: atan2(-center3.x, -center3.z),
+                                pitch: atan2(center3.y, simd_length(SIMD2(center3.x, center3.z)))))
         }
     }
 
@@ -146,39 +169,52 @@ public struct ScreenLayout: Sendable, Equatable {
         tiltRotation.act(untiltedPoint(arc: s, height: y))
     }
 
-    /// Which panel a ray from the origin along `direction` (anchor frame) hits, with UV in 0...1
-    /// (u left→right, v top→bottom).
-    public func hit(direction: SIMD3<Float>, margin: Float = 0) -> (index: Int, uv: SIMD2<Float>)? {
-        let d = tiltRotation.inverse.act(simd_normalize(direction))
-        var s: Float, y: Float
+    private func intersect(_ direction: SIMD3<Float>) -> SIMD2<Float>? {
+        let len2 = simd_length_squared(direction)
+        guard len2.isFinite, len2 > 1e-12 else { return nil }
+        let d = tiltRotation.inverse.act(direction / sqrt(len2))
         let r = radius
         if !r.isFinite {
             guard d.z < -1e-5 else { return nil }
             let t = -distance / d.z
-            s = d.x * t; y = d.y * t
-        } else {
-            // Cylinder axis is vertical through (0, *, c); ray from origin.
-            let c = r - distance
-            let a = d.x * d.x + d.z * d.z
-            guard a > 1e-8 else { return nil }
-            let b = -2 * c * d.z
-            let k = c * c - r * r
-            let disc = b * b - 4 * a * k
-            guard disc >= 0 else { return nil }
-            let t = (-b + sqrt(disc)) / (2 * a)
-            guard t > 0 else { return nil }
-            let p = d * t
-            s = r * atan2(p.x, c - p.z)
-            y = p.y
+            return SIMD2(d.x * t, d.y * t)
         }
+        // Cylinder axis is vertical through (0, *, c); ray from origin.
+        let c = r - distance
+        let a = d.x * d.x + d.z * d.z
+        guard a > 1e-8 else { return nil }
+        let b = -2 * c * d.z
+        let k = c * c - r * r
+        let disc = b * b - 4 * a * k
+        guard disc >= 0 else { return nil }
+        let t = (-b + sqrt(disc)) / (2 * a)
+        guard t > 0 else { return nil }
+        let p = d * t
+        return SIMD2(r * atan2(p.x, c - p.z), p.y)
+    }
+
+    /// Squared distance on the layout cylinder from `q` to panel `p`'s rectangle (0 inside).
+    private static func miss(_ q: SIMD2<Float>, _ p: Panel) -> Float {
+        simd_length_squared(simd_max(simd_abs(q - SIMD2(p.arcCenter, p.height)) - p.size / 2, SIMD2<Float>.zero))
+    }
+
+    /// Which panel a ray from the origin along `direction` (anchor frame) hits, with UV in 0...1
+    /// (u left→right, v top→bottom). Uses closest-rectangle tie-breaking for mixed aspect widths.
+    public func hit(direction: SIMD3<Float>, margin: Float = 0) -> (index: Int, uv: SIMD2<Float>)? {
+        guard let q = intersect(direction) else { return nil }
+        var best: (index: Int, uv: SIMD2<Float>)?
+        var bestMiss = Float.infinity
         for p in panels {
-            let u = (s - p.arcCenter) / p.size.x + 0.5
-            let v = 0.5 - (y - p.height) / p.size.y
-            if u >= -margin, u <= 1 + margin, v >= -margin, v <= 1 + margin {
-                return (p.index, SIMD2(min(max(u, 0), 1), min(max(v, 0), 1)))
+            let u = (q.x - p.arcCenter) / p.size.x + 0.5
+            let v = 0.5 - (q.y - p.height) / p.size.y
+            guard u >= -margin, u <= 1 + margin, v >= -margin, v <= 1 + margin else { continue }
+            let m = Self.miss(q, p)
+            if m < bestMiss {
+                bestMiss = m
+                best = (p.index, SIMD2(min(max(u, 0), 1), min(max(v, 0), 1)))
             }
         }
-        return nil
+        return best
     }
 
     /// Point on the layout surface (arc length, height; untilted frame) seen at this yaw/pitch
@@ -204,9 +240,22 @@ public struct ScreenLayout: Sendable, Equatable {
         return SIMD2(r * atan2(p.x, c - p.z), p.y)
     }
 
-    /// Panel whose centre is angularly closest to `direction`.
+    /// Panel closest to `direction` (rectangle-distance on mixed-aspect layouts so wide screens
+    /// never lose their edges to narrower neighbours).
     public func nearest(direction: SIMD3<Float>) -> Int? {
-        let d = simd_normalize(direction)
+        let len2 = simd_length_squared(direction)
+        guard len2.isFinite, len2 > 1e-12 else { return nil }
+        if let f = panels.first, panels.contains(where: { $0.size != f.size }), let q = intersect(direction) {
+            return panels.min { Self.miss(q, $0) < Self.miss(q, $1) }?.index
+        }
+        let d = direction / sqrt(len2)
         return panels.max { simd_dot(simd_normalize($0.center), d) < simd_dot(simd_normalize($1.center), d) }?.index
+    }
+
+    /// Direct gaze pick: prefers an exact panel hit over nearest fallback.
+    public func pick(direction: SIMD3<Float>) -> Int? {
+        let len2 = simd_length_squared(direction)
+        guard len2.isFinite, len2 > 1e-12 else { return nil }
+        return hit(direction: direction)?.index ?? nearest(direction: direction)
     }
 }

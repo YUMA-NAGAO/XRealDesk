@@ -18,13 +18,24 @@ final class VirtualDisplayManager {
     }
 
     /// Framebuffer headroom so resolution changes can be applied in place (windows stay put).
+    /// On M1 / low-memory profiles, cap default headroom at 3840x2160 unless the requested mode is larger.
     static let maxPixels = (width: 7680, height: 2880)
+    static let ecoMaxPixels = (width: 3840, height: 2160)
 
     private(set) var screens: [Screen] = []
     private var modeSignature = ""
     private var resolution = ResolutionPreset.default
     private var hiDPI = false
     private var refreshRate = 60
+    private var lowMemoryHeadroom = false
+
+    /// Runtime availability check for private CGVirtualDisplay classes (defensive for macOS 27+).
+    static var isSupportedByOS: Bool {
+        NSClassFromString("CGVirtualDisplay") != nil
+            && NSClassFromString("CGVirtualDisplayDescriptor") != nil
+            && NSClassFromString("CGVirtualDisplaySettings") != nil
+            && NSClassFromString("CGVirtualDisplayMode") != nil
+    }
 
     /// Same format as `Settings.displaySignature`.
     var signature: String { screens.isEmpty ? "" : "\(screens.count)-\(modeSignature)" }
@@ -37,9 +48,25 @@ final class VirtualDisplayManager {
 
     /// Bring the set of virtual displays in line with the settings. Changing only the count adds or
     /// removes displays at the end, so windows on the screens you keep don't get shuffled.
-    func sync(count: Int, resolution: ResolutionPreset, hiDPI: Bool, refreshRate: Int) -> SyncResult {
+    func sync(count: Int, resolution: ResolutionPreset, hiDPI: Bool, refreshRate: Int,
+              lowMemoryHeadroom: Bool = false) -> SyncResult {
+        let count = max(0, count)
+        if count == 0 {
+            guard !screens.isEmpty else {
+                modeSignature = ""
+                return .unchanged
+            }
+            destroyAll()
+            return .resized
+        }
+        guard Self.isSupportedByOS else {
+            Log.error("CGVirtualDisplay private API is unavailable on this macOS build")
+            return .unchanged
+        }
+        DisplayBoundsCache.invalidate()
+        defer { DisplayBoundsCache.invalidate() }
         let mode = "\(resolution.id)-\(hiDPI)-\(refreshRate)"
-        if mode != modeSignature, !screens.isEmpty, fits(resolution, hiDPI: hiDPI) {
+        if mode != modeSignature, !screens.isEmpty, fits(resolution, hiDPI: hiDPI, lowMemory: self.lowMemoryHeadroom) {
             // Change the mode of the existing displays: macOS resizes them and keeps their windows.
             self.resolution = resolution
             self.hiDPI = hiDPI
@@ -64,6 +91,7 @@ final class VirtualDisplayManager {
             self.resolution = resolution
             self.hiDPI = hiDPI
             self.refreshRate = refreshRate
+            self.lowMemoryHeadroom = lowMemoryHeadroom
             modeSignature = mode
             addMissingScreens(upTo: count)
             return .recreated
@@ -93,11 +121,12 @@ final class VirtualDisplayManager {
         let pointW = resolution.width, pointH = resolution.height
         let pixelW = pointW * scale, pixelH = pointH * scale
 
+        let headroom = lowMemoryHeadroom ? Self.ecoMaxPixels : Self.maxPixels
         let desc = CGVirtualDisplayDescriptor()
         desc.setDispatchQueue(DispatchQueue.main)
         desc.name = "XRealDesk \(i + 1)"
-        desc.maxPixelsWide = UInt32(max(pixelW, Self.maxPixels.width))
-        desc.maxPixelsHigh = UInt32(max(pixelH, Self.maxPixels.height))
+        desc.maxPixelsWide = UInt32(max(pixelW, headroom.width))
+        desc.maxPixelsHigh = UInt32(max(pixelH, headroom.height))
         // ~ 100 points per inch. Keeps macOS's default text scaling sensible.
         desc.sizeInMillimeters = CGSize(width: Double(pointW) * 0.254, height: Double(pointH) * 0.254)
         desc.vendorID = Self.vendorID
@@ -114,7 +143,17 @@ final class VirtualDisplayManager {
         if !display.apply(makeSettings()) {
             Log.error("applySettings failed for virtual display \(display.displayID)")
         }
-        Log.info("Created virtual display \(i + 1): id \(display.displayID) \(pointW)x\(pointH)\(hiDPI ? " HiDPI" : "") @\(refreshRate)Hz")
+        // macOS 27 (Golden Gate) can auto-mirror a newly created CGVirtualDisplay onto a physical
+        // display; explicitly break any mirror relationship right away.
+        if CGDisplayIsInMirrorSet(display.displayID) != 0 {
+            var cfg: CGDisplayConfigRef?
+            if CGBeginDisplayConfiguration(&cfg) == .success, let cfg {
+                CGConfigureDisplayMirrorOfDisplay(cfg, display.displayID, kCGNullDirectDisplay)
+                let r = CGCompleteDisplayConfiguration(cfg, .forAppOnly)
+                Log.info("Un-mirrored newly created virtual display \(display.displayID): \(r.rawValue)")
+            }
+        }
+        Log.info("Created virtual display \(i + 1): id \(display.displayID) \(pointW)x\(pointH)\(hiDPI ? " HiDPI" : "") @\(refreshRate)Hz (headroom \(headroom.width)x\(headroom.height))")
         return Screen(index: i, display: display,
                       pointSize: CGSize(width: pointW, height: pointH),
                       pixelSize: CGSize(width: pixelW, height: pixelH))
@@ -134,9 +173,10 @@ final class VirtualDisplayManager {
         return settings
     }
 
-    private func fits(_ r: ResolutionPreset, hiDPI: Bool) -> Bool {
+    private func fits(_ r: ResolutionPreset, hiDPI: Bool, lowMemory: Bool) -> Bool {
         let s = hiDPI ? 2 : 1
-        return r.width * s <= Self.maxPixels.width && r.height * s <= Self.maxPixels.height
+        let cap = lowMemory ? Self.ecoMaxPixels : Self.maxPixels
+        return r.width * s <= cap.width && r.height * s <= cap.height
     }
 
     /// Make sure each virtual display runs the intended mode (HiDPI "looks like" size with 2x pixels).
@@ -144,29 +184,44 @@ final class VirtualDisplayManager {
     @discardableResult
     func enforceModes() -> Bool {
         var allGood = true
+        var changed = false
         for s in screens {
+            guard Self.isVirtual(s.id), CGDisplayIsBuiltin(s.id) == 0 else {
+                Log.error("Refusing to set display mode on non-virtual display \(s.id)")
+                continue
+            }
             guard CGDisplayIsOnline(s.id) != 0 else { allGood = false; continue }
-            if let cur = CGDisplayCopyDisplayMode(s.id),
-               cur.width == Int(s.pointSize.width), cur.pixelWidth == Int(s.pixelSize.width) {
+            let sizeMatch: (CGDisplayMode) -> Bool = {
+                $0.width == Int(s.pointSize.width) && $0.height == Int(s.pointSize.height)
+                    && $0.pixelWidth == Int(s.pixelSize.width) && $0.pixelHeight == Int(s.pixelSize.height)
+            }
+            let rateMatch: (CGDisplayMode) -> Bool = {
+                sizeMatch($0) && ($0.refreshRate <= 0 || abs($0.refreshRate - Double(self.refreshRate)) <= 1.0)
+            }
+            if let cur = CGDisplayCopyDisplayMode(s.id), rateMatch(cur) {
                 continue
             }
             let opts = [kCGDisplayShowDuplicateLowResolutionModes: kCFBooleanTrue] as CFDictionary
             let modes = (CGDisplayCopyAllDisplayModes(s.id, opts) as? [CGDisplayMode]) ?? []
-            if let m = modes.first(where: { $0.width == Int(s.pointSize.width) && $0.pixelWidth == Int(s.pixelSize.width) }) {
+            if let m = modes.first(where: rateMatch) ?? modes.first(where: sizeMatch) {
                 let r = CGDisplaySetDisplayMode(s.id, m, nil)
-                Log.info("Set mode on virtual display \(s.index + 1): \(m.width)x\(m.height) (\(m.pixelWidth)px) -> \(r.rawValue)")
-                if r != .success { allGood = false }
+                Log.info("Set mode on virtual display \(s.index + 1): \(m.width)x\(m.height) (\(m.pixelWidth)x\(m.pixelHeight)px) -> \(r.rawValue)")
+                if r == .success { changed = true } else { allGood = false }
             } else {
-                let list = modes.map { "\($0.width)x\($0.height)/\($0.pixelWidth)" }.joined(separator: ", ")
+                let list = modes.map { "\($0.width)x\($0.height)/\($0.pixelWidth)x\($0.pixelHeight)" }.joined(separator: ", ")
                 Log.info("No exact mode for display \(s.index + 1) yet; available: \(list)")
                 allGood = false   // right after a mode change the list can lag: try again
             }
         }
+        if changed { DisplayBoundsCache.invalidate() }
         return allGood
     }
 
     func destroyAll() {
-        if !screens.isEmpty { Log.info("Removing \(screens.count) virtual display(s)") }
+        if !screens.isEmpty {
+            Log.info("Removing \(screens.count) virtual display(s)")
+            DisplayBoundsCache.invalidate()
+        }
         screens.removeAll()   // releasing CGVirtualDisplay objects removes the displays
         modeSignature = ""
     }

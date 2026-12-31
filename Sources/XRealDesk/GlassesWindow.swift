@@ -35,9 +35,16 @@ final class MetalHostView: NSView {
         metalLayer.framebufferOnly = true
         metalLayer.maximumDrawableCount = 3
         metalLayer.displaySyncEnabled = true
+        metalLayer.presentsWithTransaction = false
+        metalLayer.wantsExtendedDynamicRangeContent = false
         metalLayer.backgroundColor = NSColor.black.cgColor
         metalLayer.isOpaque = true
         return metalLayer
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        updateDrawableSize()
     }
 
     override func viewDidChangeBackingProperties() {
@@ -51,9 +58,15 @@ final class MetalHostView: NSView {
     }
 
     private func updateDrawableSize() {
-        let scale = window?.backingScaleFactor ?? 1
-        metalLayer.contentsScale = scale
-        metalLayer.drawableSize = CGSize(width: bounds.width * scale, height: bounds.height * scale)
+        guard let window else { return }
+        let px = convertToBacking(bounds).size
+        let size = CGSize(width: px.width.rounded(), height: px.height.rounded())
+        if metalLayer.contentsScale != window.backingScaleFactor {
+            metalLayer.contentsScale = window.backingScaleFactor
+        }
+        if size.width > 0, size.height > 0, metalLayer.drawableSize != size {
+            metalLayer.drawableSize = size
+        }
         layoutHUD()
     }
 
@@ -68,8 +81,10 @@ final class MetalHostView: NSView {
         hudHideWork?.cancel()
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        // Attached only while showing, so the window is otherwise a single opaque Metal layer.
-        for hud in huds where hud.superlayer == nil { layer?.addSublayer(hud) }
+        // Attach only needed HUD layers so 2D mode stays a single opaque Metal layer for Direct-to-Display scanout.
+        for (i, hud) in huds.enumerated() where hud.superlayer == nil && (i == 0 || isSideBySide) {
+            layer?.addSublayer(hud)
+        }
         for hud in huds {
             hud.string = text
             hud.contentsScale = window?.backingScaleFactor ?? 2
@@ -125,12 +140,22 @@ final class MetalHostView: NSView {
 
     private let progressTrack = CALayer(), progressFill = CALayer(), progressText = CATextLayer()
     private var progressConfigured = false
+    private var lastProgressKey = ""
 
     /// `fraction` nil hides the bar.
     func showProgress(_ fraction: Double?, text: String) {
+        guard let fraction else {
+            lastProgressKey = ""
+            CATransaction.begin(); CATransaction.setDisableActions(true)
+            [progressTrack, progressFill, progressText].forEach { $0.removeFromSuperlayer() }
+            CATransaction.commit()
+            return
+        }
+        let key = "\(Int(fraction * 400))|\(text)|\(Int(bounds.width))x\(Int(bounds.height))"
+        if progressTrack.superlayer != nil, key == lastProgressKey { return }
+        lastProgressKey = key
         CATransaction.begin(); CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
-        guard let fraction else { [progressTrack, progressFill, progressText].forEach { $0.removeFromSuperlayer() }; return }
         if !progressConfigured {
             progressConfigured = true
             progressTrack.backgroundColor = NSColor(white: 1, alpha: 0.18).cgColor
@@ -220,5 +245,16 @@ final class GlassesWindow: NSWindow {
 
     func move(to screen: NSScreen) {
         setFrame(screen.frame, display: true)
+    }
+
+    /// Window IDs to exclude from ScreenCaptureKit when capturing display `id` to prevent hall-of-mirrors.
+    /// In normal non-overlapping mode returns empty set (zero filter churn).
+    func captureExclusions(for id: CGDirectDisplayID) -> Set<CGWindowID> {
+        guard windowNumber > 0 else { return [] }
+        if isPreview { return [CGWindowID(windowNumber)] }
+        if let screen = DisplayConfigurator.screen(for: id), screen.frame.intersects(frame) {
+            return [CGWindowID(windowNumber)]
+        }
+        return []
     }
 }

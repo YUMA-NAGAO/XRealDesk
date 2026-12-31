@@ -25,58 +25,55 @@ public struct HeadPredictor: Sendable {
         public var values = SIMD64<Float>(repeating: 0)
     }
 
-    private var gyroRing = [SIMD3<Float>](repeating: .zero, count: ringSize)
-    private var accelRing = [SIMD3<Float>](repeating: .zero, count: ringSize)
-    private var head = 0          // next write index
+    /// O(1) prefix-sum ring (512 power-of-2 entries): `add` does 2 SIMD adds + 1 store instead of
+    /// 14 sliding-window array updates, and `features` is computed lazily only when the compositor reads a pose.
+    private struct Cum: Sendable { var g = SIMD3<Double>.zero; var a = SIMD3<Double>.zero }
+    private var ring = ContiguousArray<Cum>(repeating: Cum(), count: ringSize)
+    private var cum = Cum()
+    private var head = 0
     private var count = 0
-    /// Running sums of the last k samples for each window edge (Double: no drift).
-    private var gyroSums = [SIMD3<Double>](repeating: .zero, count: gyroEdges.count)
-    private var accelSums = [SIMD3<Double>](repeating: .zero, count: accelEdges.count)
-    private var accelSlowSum = SIMD3<Double>(repeating: 0)
 
     public init() {}
 
-    public mutating func reset() { self = HeadPredictor() }
+    public mutating func reset() {
+        cum = Cum()
+        head = 0
+        count = 0
+    }
 
     public mutating func add(gyro: SIMD3<Float>, accel: SIMD3<Float>) {
         guard gyro.x.isFinite, gyro.y.isFinite, gyro.z.isFinite,
               accel.x.isFinite, accel.y.isFinite, accel.z.isFinite else { reset(); return }
-        let n = HeadPredictor.ringSize
-        func old(_ ring: [SIMD3<Float>], _ k: Int) -> SIMD3<Double> {   // sample k back from the newest-to-be
-            SIMD3<Double>(ring[(head - k + n) % n])
-        }
-        for (j, k) in HeadPredictor.gyroEdges.enumerated() {
-            gyroSums[j] += SIMD3<Double>(gyro)
-            if count >= k { gyroSums[j] -= old(gyroRing, k) }
-        }
-        for (j, k) in HeadPredictor.accelEdges.enumerated() {
-            accelSums[j] += SIMD3<Double>(accel)
-            if count >= k { accelSums[j] -= old(accelRing, k) }
-        }
-        accelSlowSum += SIMD3<Double>(accel)
-        if count >= HeadPredictor.slowWindow { accelSlowSum -= old(accelRing, HeadPredictor.slowWindow) }
-        gyroRing[head] = gyro; accelRing[head] = accel
-        head = (head + 1) % n
-        count = min(count + 1, n)
+        cum.g += SIMD3<Double>(gyro)
+        cum.a += SIMD3<Double>(accel)
+        ring[head & 511] = cum
+        head &+= 1
+        if count < HeadPredictor.ringSize { count += 1 }
     }
 
     /// nil until there's enough history.
     public var features: Features? {
         guard count > HeadPredictor.slowWindow else { return nil }
         var f = Features()
-        var i = 0
-        var prev = SIMD3<Double>(repeating: 0), prevK = 0
-        for (j, k) in HeadPredictor.gyroEdges.enumerated() {
-            let m = (gyroSums[j] - prev) / Double(k - prevK)
-            f.values[i] = Float(m.x); f.values[i + 1] = Float(m.y); f.values[i + 2] = Float(m.z); i += 3
-            prev = gyroSums[j]; prevK = k
-        }
-        let slow = accelSlowSum / Double(HeadPredictor.slowWindow)
-        prev = .zero; prevK = 0
-        for (j, k) in HeadPredictor.accelEdges.enumerated() {
-            let m = (accelSums[j] - prev) / Double(k - prevK) - slow
-            f.values[i] = Float(m.x); f.values[i + 1] = Float(m.y); f.values[i + 2] = Float(m.z); i += 3
-            prev = accelSums[j]; prevK = k
+        let n = head &- 1
+        let p0 = ring[n & 511]
+        let slow = (p0.a - ring[(n &- HeadPredictor.slowWindow) & 511].a) / Double(HeadPredictor.slowWindow)
+        var prev = p0
+        var prevK = 0
+        var k = 2   // window edges: 2, 4, 8, 16, 32, 64, 128
+        for j in 0..<7 {
+            let c = ring[(n &- k) & 511]
+            let inv = 1.0 / Double(k - prevK)
+            let g = (prev.g - c.g) * inv
+            let i = 3 * j
+            f.values[i] = Float(g.x); f.values[i + 1] = Float(g.y); f.values[i + 2] = Float(g.z)
+            if j < 6 {
+                let a = (prev.a - c.a) * inv - slow
+                f.values[21 + i] = Float(a.x); f.values[22 + i] = Float(a.y); f.values[23 + i] = Float(a.z)
+            }
+            prev = c
+            prevK = k
+            k <<= 1
         }
         return f
     }
@@ -102,13 +99,16 @@ public struct HeadPredictor: Sendable {
             self.sizes = sizes; self.mean = mean; self.scale = scale
             self.w1 = w1; self.b1 = b1; self.w2 = w2; self.b2 = b2; self.w3 = w3; self.b3 = b3
         }
-        public var isUsable: Bool {
-            sizes.count == 4 && sizes[0] == featureCount && sizes[3] == 3 * horizonsMs.count
+        public var hasValidShape: Bool {
+            sizes.count == 4 && sizes[0] == featureCount && sizes[1] > 0 && sizes[2] > 0
+                && sizes[3] == 3 * horizonsMs.count
                 && mean.count == sizes[0] && scale.count == sizes[0]
                 && w1.count == sizes[0] * sizes[1] && b1.count == sizes[1]
                 && w2.count == sizes[1] * sizes[2] && b2.count == sizes[2]
                 && w3.count == sizes[2] * sizes[3] && b3.count == sizes[3]
-                && [mean, scale, w1, b1, w2, b2, w3, b3].allSatisfy { $0.allSatisfy(\.isFinite) }
+        }
+        public var isUsable: Bool {
+            hasValidShape && [mean, scale, w1, b1, w2, b2, w3, b3].allSatisfy { $0.allSatisfy(\.isFinite) }
         }
     }
 
@@ -142,12 +142,14 @@ public struct HeadPredictor: Sendable {
     /// Held-out sessions: 2–8°/s beat 5–20°/s (slow movement 0.73 vs 0.77 px jitter).
     static let hybridDegreesPerSecond: (start: Float, full: Float) = (2, 8)
 
-    /// Head speed (°/s) over the last ~32 ms, from the features.
+    /// Head speed (°/s) over the last ~32 ms, from the features (unrolled, zero heap alloc).
     static func speed(_ f: Features) -> Float {
-        var w = SIMD3<Float>(repeating: 0)
-        let weights: [Float] = [2, 2, 4, 8, 16]   // 0-2, 2-4, 4-8, 8-16, 16-32 ms bins
-        for (k, x) in weights.enumerated() { w += SIMD3(f.values[3 * k], f.values[3 * k + 1], f.values[3 * k + 2]) * x }
-        return simd_length(w / 32) * 180 / .pi
+        let b0 = SIMD3(f.values[0], f.values[1], f.values[2]) * 2
+        let b1 = SIMD3(f.values[3], f.values[4], f.values[5]) * 2
+        let b2 = SIMD3(f.values[6], f.values[7], f.values[8]) * 4
+        let b3 = SIMD3(f.values[9], f.values[10], f.values[11]) * 8
+        let b4 = SIMD3(f.values[12], f.values[13], f.values[14]) * 16
+        return simd_length((b0 + b1 + b2 + b3 + b4) / 32) * 180 / .pi
     }
 
     /// Head-frame rotation vector (radians) expected over the next `seconds`.
@@ -175,7 +177,7 @@ public struct HeadPredictor: Sendable {
         let t = x * x * (3 - 2 * x)
         let still = rotation(f, seconds: seconds, weights: p.still)
         func output(_ n: Net) -> SIMD3<Float>? {
-            netHidden(f, net: n).flatMap { netRotation(hidden: $0, seconds: seconds, w3: n.w3, b3: n.b3) }
+            netRotationFast(f, seconds: seconds, net: n)
         }
         guard t > 0 else { return still }
         var u: Float = 1
@@ -189,10 +191,63 @@ public struct HeadPredictor: Sendable {
         return still * (1 - t) + net * t
     }
 
+    private static func denseTanh(_ x: UnsafeMutablePointer<Float>, _ ni: Int,
+                                  _ w: [Float], _ b: [Float], _ o: UnsafeMutablePointer<Float>) {
+        let no = b.count
+        for j in 0..<no { o[j] = b[j] }
+        w.withUnsafeBufferPointer { wb in
+            for i in 0..<ni {
+                let v = x[i]
+                if v == 0 { continue }
+                let row = i * no
+                for j in 0..<no { o[j] += v * wb[row + j] }
+            }
+        }
+        for j in 0..<no { o[j] = tanhf(o[j]) }
+    }
+
+    /// Zero-heap-allocation neural net inference for the 120 Hz render thread (evaluates only the
+    /// 1–2 needed horizons instead of allocating 4 arrays + scanning all weights every frame).
+    public static func netRotationFast(_ f: Features, seconds: Double, net n: Net) -> SIMD3<Float>? {
+        guard n.hasValidShape, let first = horizonsMs.first, let last = horizonsMs.last else { return nil }
+        let ms = Float(seconds * 1000)
+        guard ms > 0 else { return .zero }
+        let hs = horizonsMs, n1 = n.sizes[1], n2 = n.sizes[2], n3 = n.sizes[3]
+        return withUnsafeTemporaryAllocation(of: Float.self, capacity: featureCount) { x in
+            withUnsafeTemporaryAllocation(of: Float.self, capacity: n1) { h1 in
+                withUnsafeTemporaryAllocation(of: Float.self, capacity: n2) { h2 -> SIMD3<Float>? in
+                    for i in 0..<featureCount { x[i] = (f.values[i] - n.mean[i]) / max(n.scale[i], 1e-12) }
+                    denseTanh(x.baseAddress!, featureCount, n.w1, n.b1, h1.baseAddress!)
+                    denseTanh(h1.baseAddress!, n1, n.w2, n.b2, h2.baseAddress!)
+                    func at(_ k: Int) -> SIMD3<Float> {
+                        var s = SIMD3(n.b3[3 * k], n.b3[3 * k + 1], n.b3[3 * k + 2])
+                        n.w3.withUnsafeBufferPointer { w3 in
+                            for i in 0..<n2 {
+                                let r = i * n3 + 3 * k
+                                s += h2[i] * SIMD3(w3[r], w3[r + 1], w3[r + 2])
+                            }
+                        }
+                        return s * (.pi / 180)
+                    }
+                    let r: SIMD3<Float>
+                    if ms <= first { r = at(0) * (ms / first) }
+                    else if ms >= last { r = at(hs.count - 1) * (ms / last) }
+                    else {
+                        var k = 0
+                        while k + 1 < hs.count && hs[k + 1] < ms { k += 1 }
+                        let t = (ms - hs[k]) / (hs[k + 1] - hs[k])
+                        r = at(k) * (1 - t) + at(k + 1) * t
+                    }
+                    return r.x.isFinite && r.y.isFinite && r.z.isFinite ? r : nil
+                }
+            }
+        }
+    }
+
     /// The neural net's last hidden layer for these features (what its output layer reads).
     public static func netHidden(_ f: Features, net: Net) -> [Float]? {
         let sizes = net.sizes
-        guard net.isUsable else { return nil }
+        guard net.hasValidShape else { return nil }
         var x = [Float](repeating: 0, count: sizes[0])
         for i in 0..<sizes[0] { x[i] = (f.values[i] - net.mean[i]) / max(net.scale[i], 1e-12) }
         func layer(_ input: [Float], _ w: [Float], _ b: [Float], _ n: Int, tanh apply: Bool) -> [Float] {

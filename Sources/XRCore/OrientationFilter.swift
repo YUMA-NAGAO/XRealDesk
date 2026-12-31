@@ -227,10 +227,17 @@ public struct OrientationFilter: Sendable {
         }
 
         // --- Integrate body-frame rate: q ← q ⊗ exp(ω dt / 2)
-        let angle = simd_length(omega) * dt
-        if angle > 1e-9 {
-            orientation = (orientation * simd_quatf(angle: angle, axis: omega / simd_length(omega))).normalized
+        // Small-angle Taylor series eliminates sin/cos/acos at 1 kHz (< 2e-11 rad truncation error).
+        @inline(__always) func expHalf(_ v: SIMD3<Float>) -> simd_quatf {
+            let h2 = simd_length_squared(v)
+            if h2 > 0.0025 {
+                let h = h2.squareRoot()
+                return simd_quatf(vector: SIMD4(v * (sin(h) / h), cos(h)))
+            }
+            return simd_quatf(vector: SIMD4(v * (1 - h2 * (1 / 6 - h2 / 120)), 1 - h2 * (0.5 - h2 / 24)))
         }
+
+        orientation = (orientation * expHalf(omega * (0.5 * dt))).normalized
 
         // --- What the screens are drawn with: the same head motion, the estimate's tilt
         // corrections folded in gradually, mostly while the head turns.
@@ -238,17 +245,19 @@ public struct OrientationFilter: Sendable {
             presented = orientation; presentedValid = !warm; presentMotion = .zero
         } else {
             presentMotion += (gyroRate - presentMotion) * min(1, dt / 0.05)
-            let turn = simd_length(gyroRate) * dt
-            if turn > 1e-9 { presented = presented * simd_quatf(angle: turn, axis: gyroRate / simd_length(gyroRate)) }
+            presented = presented * expHalf(gyroRate * (0.5 * dt))
             var diff = presented.inverse * orientation
             if diff.real < 0 { diff = simd_quatf(vector: -diff.vector) }
-            let apart = diff.angle
-            if apart > 1e-7 {
+            let sh = simd_length(diff.imag)
+            let small = sh < 0.025
+            let apart = small ? 2 * sh : diff.angle
+            if sh > 5e-8 {
                 let t = min(max((apart - settings.presentLargeStart) / max(settings.presentLargeFull - settings.presentLargeStart, 1e-6), 0), 1)
                 let rate = settings.presentStillRate
                     + min(settings.presentMotionRate * simd_length(presentMotion), settings.presentMotionMax)
                     + settings.presentLargeRate * t * t * (3 - 2 * t)
-                presented = presented * simd_quatf(angle: apart * min(1, rate * dt), axis: diff.axis)
+                let k = min(1, rate * dt)
+                presented = presented * (small ? expHalf(diff.imag * k) : simd_quatf(angle: apart * k, axis: diff.axis))
             }
             presented = presented.normalized
         }

@@ -119,6 +119,11 @@ final class Settings: ObservableObject {
     }
 
     // Screens
+    /// Include the Mac's built-in screen as one of the screens shown in the glasses (default ON:
+    /// 1 screen = Mac only, 2 screens = Mac + 1 virtual, 3 screens = Mac + 2 virtual).
+    @Published var includeMacScreen: Bool { didSet { d.set(includeMacScreen, forKey: "includeMacScreen") } }
+    /// Runtime aspect ratio of the Mac's physical display (not persisted; updated when displays change).
+    @Published private(set) var macAspect: Float = 16.0 / 10.0
     @Published var screenCount: Int {
         didSet {
             d.set(screenCount, forKey: "screenCount")
@@ -160,7 +165,10 @@ final class Settings: ObservableObject {
     }
     @Published var resolutionID: String { didSet { d.set(resolutionID, forKey: "resolution") } }
     @Published var hiDPI: Bool { didSet { d.set(hiDPI, forKey: "hiDPI") } }
+    /// Glasses output / head-tracked compositor refresh rate (60 or 120 Hz).
     @Published var refreshRate: Int { didSet { d.set(refreshRate, forKey: "refreshRate") } }
+    /// Virtual display refresh rate (decoupled at 60 Hz in M1 120Hz Eco to halve WindowServer power).
+    @Published var virtualRefreshRate: Int { didSet { d.set(virtualRefreshRate, forKey: "virtualRefreshRate") } }
     @Published var glassesIsMain: Bool { didSet { d.set(glassesIsMain, forKey: "glassesIsMain") } }
     @Published var placement: ScreenPlacement { didSet { d.set(placement.rawValue, forKey: "placement") } }
     /// Custom arrangement: each glasses screen's offset from the laptop screen's top-left (points).
@@ -183,6 +191,8 @@ final class Settings: ObservableObject {
     // Tracking
     @Published var trackingMode: TrackingMode { didSet { d.set(trackingMode.rawValue, forKey: "trackingMode") } }
     @Published var cursorFollowsGaze: Bool { didSet { d.set(cursorFollowsGaze, forKey: "cursorFollowsGaze") } }
+    /// Failsafe: bake macOS's native cursor into ScreenCaptureKit frames instead of the 120 Hz Metal overlay.
+    @Published var useSystemCursor: Bool { didSet { d.set(useSystemCursor, forKey: "useSystemCursor") } }
     /// When the cursor jumps to the screen you look at, focus the window you last used there.
     @Published var keyboardFollowsGaze: Bool { didSet { d.set(keyboardFollowsGaze, forKey: "keyboardFollowsGaze") } }
     /// Put windows back on their glasses screens after restarts, unplugging, sleep.
@@ -236,6 +246,13 @@ final class Settings: ObservableObject {
     @Published var lensCorrection: Bool { didSet { d.set(lensCorrection, forKey: "lensCorrection") } }
 
     // General
+    @Published var performanceProfile: PerformanceProfile { didSet { d.set(performanceProfile.rawValue, forKey: "performanceProfile") } }
+    @Published var thermalGuard: Bool { didSet { d.set(thermalGuard, forKey: "thermalGuard") } }
+    @Published var ecoShader: Bool { didSet { d.set(ecoShader, forKey: "ecoShader") } }
+    @Published var adaptiveIdleSave: Bool { didSet { d.set(adaptiveIdleSave, forKey: "adaptiveIdleSave") } }
+    @Published var captureThrottle: Bool { didSet { d.set(captureThrottle, forKey: "captureThrottle") } }
+    @Published var captureQueueDepth: Int { didSet { d.set(captureQueueDepth, forKey: "captureQueueDepth") } }
+    @Published var lowMemoryHeadroom: Bool { didSet { d.set(lowMemoryHeadroom, forKey: "lowMemoryHeadroom") } }
     @Published var autoExtendDisplay: Bool { didSet { d.set(autoExtendDisplay, forKey: "autoExtendDisplay") } }
     @Published var hotkeysEnabled: Bool { didSet { d.set(hotkeysEnabled, forKey: "hotkeysEnabled") } }
     @Published var showHUD: Bool { didSet { d.set(showHUD, forKey: "showHUD") } }
@@ -255,22 +272,44 @@ final class Settings: ObservableObject {
 
     static let maxScreens = 8
 
-    init(defaults: UserDefaults = .standard) {
+    let hardware: HardwareInfo
+
+    init(defaults: UserDefaults = .standard, hardware: HardwareInfo = HardwareInfo.detect()) {
+        self.hardware = hardware
+        let rec = hardware.recommendedProfile
+        let pd = rec.defaults
         d = defaults
         d.register(defaults: [
-            "screenCount": 3, "rows": 1, "resolution": ResolutionPreset.default.id, "hiDPI": true,
-            "refreshRate": 120, "glassesIsMain": false,
+            "performanceProfile": rec.rawValue,
+            "thermalGuard": true,
+            "ecoShader": pd.ecoShader,
+            "adaptiveIdleSave": true,
+            "captureThrottle": pd.captureThrottle,
+            "captureQueueDepth": pd.captureQueueDepth,
+            "lowMemoryHeadroom": pd.lowMemoryHeadroom,
+            "includeMacScreen": true,
+            "screenCount": pd.screenCount, "rows": 1, "resolution": ResolutionPreset.default.id, "hiDPI": pd.hiDPI,
+            "refreshRate": pd.refreshRate, "virtualRefreshRate": pd.virtualRefreshRate, "glassesIsMain": false,
             "screenWidthDegrees": 33.0, "gapDegrees": 1.5, "curve": 0.55, "tiltDegrees": 0.0,
-            "trackingMode": TrackingMode.smart.rawValue, "cursorFollowsGaze": true, "keyboardFollowsGaze": true, "windowMemory": true,
+            "trackingMode": TrackingMode.smart.rawValue, "cursorFollowsGaze": true, "useSystemCursor": false, "keyboardFollowsGaze": true, "windowMemory": true,
             "predictionMs": 14.0, "neckModel": true, "scanOut": 1, "stabilityDegrees": 0.0, "followLag": 0.3, "flickSensitivity": 0.5, "smartFlick": false, "rollDegrees": 0.0, "screenDistance": 1.5,
-            "sharpen": 0.35, "subpixel": 2, "subpixelStrength": 1.0, "warmth": 0.0, "focusDim": 0.25, "brightness": 1.0, "highlightCursorScreen": true, "cornerRadius": 0.018, "renderScale": 2.0, "lensCorrection": true,
+            "sharpen": pd.sharpen, "subpixel": pd.subpixel, "subpixelStrength": 1.0, "warmth": 0.0, "focusDim": 0.25, "brightness": 1.0, "highlightCursorScreen": true, "cornerRadius": 0.018, "renderScale": pd.renderScale, "lensCorrection": true,
             "autoExtendDisplay": true, "hotkeysEnabled": true, "showHUD": true, "mirrorWhenQuitting": true, "glassesOffMoveDelay": 10.0, "diagnosticLog": false, "showInDock": true,
         ])
+        performanceProfile = PerformanceProfile(rawValue: d.string(forKey: "performanceProfile") ?? "") ?? rec
+        thermalGuard = d.bool(forKey: "thermalGuard")
+        ecoShader = d.bool(forKey: "ecoShader")
+        adaptiveIdleSave = d.bool(forKey: "adaptiveIdleSave")
+        captureThrottle = d.bool(forKey: "captureThrottle")
+        captureQueueDepth = min(max(d.integer(forKey: "captureQueueDepth"), 3), 6)
+        lowMemoryHeadroom = d.bool(forKey: "lowMemoryHeadroom")
+        includeMacScreen = d.bool(forKey: "includeMacScreen")
         screenCount = min(max(d.integer(forKey: "screenCount"), 1), Settings.maxScreens)
         rows = min(max(d.integer(forKey: "rows"), 1), 3)
         resolutionID = ResolutionPreset.from(id: d.string(forKey: "resolution") ?? "").id
         hiDPI = d.bool(forKey: "hiDPI")
         refreshRate = d.integer(forKey: "refreshRate") == 120 ? 120 : 60
+        virtualRefreshRate = d.integer(forKey: "virtualRefreshRate") == 120 ? 120 : 60
         glassesIsMain = d.bool(forKey: "glassesIsMain")
         placement = ScreenPlacement(rawValue: d.string(forKey: "placement") ?? "") ?? .above
         var offsets: [Int: CGPoint] = [:]
@@ -284,6 +323,7 @@ final class Settings: ObservableObject {
         tiltDegrees = Self.number(d, "tiltDegrees", -30, 30)
         trackingMode = TrackingMode(rawValue: d.string(forKey: "trackingMode") ?? "") ?? .smart
         cursorFollowsGaze = d.bool(forKey: "cursorFollowsGaze")
+        useSystemCursor = d.bool(forKey: "useSystemCursor")
         keyboardFollowsGaze = d.bool(forKey: "keyboardFollowsGaze")
         windowMemory = d.bool(forKey: "windowMemory")
         predictionMs = Self.number(d, "predictionMs", 0, 40)
@@ -319,20 +359,52 @@ final class Settings: ObservableObject {
         diagnosticLog = d.bool(forKey: "diagnosticLog")
         Log.diagnostics = d.bool(forKey: "diagnosticLog")
         showInDock = d.bool(forKey: "showInDock")
+        // One-time upgrade for M1 Air 16GB users who previously landed on 60Hz Eco.
+        if !d.bool(forKey: "eco120Migrated") {
+            d.set(true, forKey: "eco120Migrated")
+            if performanceProfile == .m1Air60UltraBattery && rec == .m1Air120Eco {
+                apply(profile: .m1Air120Eco, includeScreenCount: false)
+            }
+        }
+    }
+
+    /// Number of macOS virtual displays to create (`0` when 1 screen with Mac included).
+    var virtualCount: Int { includeMacScreen ? max(0, screenCount - 1) : screenCount }
+
+    /// Slot index occupied by the Mac's built-in screen (bottom row, center-left), or `nil` when excluded.
+    var macSlot: Int? { Arrangement.macSlot(count: screenCount, rows: rows, includeMacScreen: includeMacScreen) }
+
+    /// Updates runtime `macAspect` from a resolved physical Mac display ID (read-only, never persisted).
+    func updateMacAspect(display id: CGDirectDisplayID) {
+        let b = CGDisplayBounds(id)
+        guard b.width > 0, b.height > 0 else { return }
+        let a = Float(b.width / b.height)
+        if abs(a - macAspect) > 1e-3 { macAspect = a }
     }
 
     /// Settings that require (re)creating macOS virtual displays when changed.
-    var displaySignature: String { "\(screenCount)-\(resolutionID)-\(hiDPI)-\(refreshRate)" }
+    /// Uses `virtualCount` and `virtualRefreshRate` so switching glasses 60/120 Hz never tears down virtual screens.
+    var displaySignature: String { displaySignature(virtualCount: virtualCount) }
 
-    func layout() -> ScreenLayout {
-        ScreenLayout(count: screenCount, rows: rows, widthDegrees: Float(screenWidthDegrees),
-                     aspect: resolution.aspect, gapDegrees: Float(gapDegrees), curve: Float(curve),
-                     tiltDegrees: Float(tiltDegrees), distance: Float(screenDistance))
+    func displaySignature(virtualCount n: Int) -> String {
+        n == 0 ? "" : "\(n)-\(resolutionID)-\(hiDPI)-\(virtualRefreshRate)"
+    }
+
+    func layout(macIncluded: Bool? = nil) -> ScreenLayout {
+        let useMac = macIncluded ?? includeMacScreen
+        let slot = Arrangement.macSlot(count: screenCount, rows: rows, includeMacScreen: useMac)
+        let refAspect = (useMac && screenCount == 1) ? macAspect : resolution.aspect
+        let aspects = (0..<screenCount).map { $0 == slot ? macAspect : resolution.aspect }
+        return ScreenLayout(aspects: aspects, referenceAspect: refAspect, rows: rows,
+                            widthDegrees: Float(screenWidthDegrees), gapDegrees: Float(gapDegrees),
+                            curve: Float(curve), tiltDegrees: Float(tiltDegrees),
+                            distance: Float(screenDistance))
     }
 
     func apply(_ p: LayoutPreset) {
         saveLook(as: currentLayoutKey)
         switchingLayout = true
+        if p.id == "ultrawide" { includeMacScreen = false }   // 32:9 ultrawide requires a virtual display
         screenCount = p.count
         rows = p.rows
         resolution = p.resolution
@@ -350,19 +422,35 @@ final class Settings: ObservableObject {
         }?.id
     }
 
-    /// The settings that work best on the Air 2 Pro (measured over many sessions): HiDPI screens,
-    /// Smart mode, 120 Hz, the best picture and tracking. Leaves your layout (screens, size, curve,
-    /// placement) alone.
+    /// Applies a hardware performance profile (120Hz Eco, 60Hz Battery, Balanced, or Max Quality).
+    func apply(profile: PerformanceProfile, includeScreenCount: Bool = false) {
+        let pd = profile.defaults
+        performanceProfile = profile
+        if includeScreenCount { screenCount = pd.screenCount }
+        hiDPI = pd.hiDPI
+        refreshRate = pd.refreshRate
+        virtualRefreshRate = pd.virtualRefreshRate
+        renderScale = pd.renderScale
+        subpixel = pd.subpixel
+        sharpen = pd.sharpen
+        ecoShader = pd.ecoShader
+        captureThrottle = pd.captureThrottle
+        captureQueueDepth = pd.captureQueueDepth
+        lowMemoryHeadroom = pd.lowMemoryHeadroom
+    }
+
+    /// The settings that work best for this Mac: on M1 / fanless Air 16GB uses 120Hz Eco;
+    /// on M3/M4 Pro/Max uses full 120 Hz HiDPI. Leaves your layout alone.
     func applyRecommended() {
-        hiDPI = true
+        apply(profile: hardware.recommendedProfile, includeScreenCount: false)
+        thermalGuard = true
+        adaptiveIdleSave = true
         trackingMode = .smart
-        refreshRate = 120
-        renderScale = 2
         lensCorrection = true
         predictionMs = 14
         stabilityDegrees = 0
         neckModel = true
-        scanOut = 1   // the Air 2 Pro lights its rows top to bottom (user eye test: bottom-to-top made edges lean)
+        scanOut = 1
         followLag = 0.3
         cursorFollowsGaze = true
         keyboardFollowsGaze = true
@@ -372,21 +460,27 @@ final class Settings: ObservableObject {
         mirrorWhenQuitting = true
         showHUD = true
         hotkeysEnabled = true
-        resetLook()
+        focusDim = 0.25; brightness = 1; highlightCursorScreen = true; cornerRadius = 0.018; warmth = 0; subpixelStrength = 1
     }
 
-    /// True when every recommended value is already set.
+    /// True when every recommended value for this Mac's hardware profile is already set.
     var isRecommended: Bool {
-        hiDPI && trackingMode == .smart && refreshRate == 120 && renderScale == 2 && lensCorrection && predictionMs == 14
-            && stabilityDegrees < 0.005 && neckModel && scanOut == 1 && cursorFollowsGaze && keyboardFollowsGaze && windowMemory
-            && autoExtendDisplay && mirrorWhenQuitting
+        let pd = hardware.recommendedProfile.defaults
+        return hiDPI == pd.hiDPI && trackingMode == .smart && refreshRate == pd.refreshRate
+            && virtualRefreshRate == pd.virtualRefreshRate && ecoShader == pd.ecoShader
+            && abs(renderScale - pd.renderScale) < 0.05 && subpixel == pd.subpixel
+            && captureThrottle == pd.captureThrottle && lensCorrection && predictionMs == 14
+            && stabilityDegrees < 0.005 && neckModel && scanOut == 1 && cursorFollowsGaze
+            && keyboardFollowsGaze && windowMemory && autoExtendDisplay && mirrorWhenQuitting
     }
 
     func resetLook() {
-        subpixel = 2
+        let pd = performanceProfile.defaults
+        subpixel = pd.subpixel
         subpixelStrength = 1
         warmth = 0
-        sharpen = 0.35; focusDim = 0.25; brightness = 1; highlightCursorScreen = true; cornerRadius = 0.018
+        sharpen = pd.sharpen; ecoShader = pd.ecoShader
+        focusDim = 0.25; brightness = 1; highlightCursorScreen = true; cornerRadius = 0.018
     }
 }
 
