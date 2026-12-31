@@ -5,7 +5,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 ROOT=$(pwd)
 APP="$ROOT/build/XRealDesk.app"
-VERSION=1.2.1
+VERSION=1.2.2
 
 # macOS 27 (Golden Gate) / Swift 6.4 fix: SwiftUI @State macros require full Xcode when installed.
 # If xcode-select points to Command Line Tools, prefer /Applications/Xcode.app for this build only.

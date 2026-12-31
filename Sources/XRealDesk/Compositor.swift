@@ -13,6 +13,7 @@ final class Compositor: NSObject, CAMetalDisplayLinkDelegate, @unchecked Sendabl
 
     struct Config {
         var layout = ScreenLayout()
+        var overviewLayout: ScreenLayout?
         var style = Renderer.Style()
         var mode: TrackingMode = .anchored
         var predictionSeconds: Double = 0.014
@@ -526,7 +527,8 @@ final class Compositor: NSObject, CAMetalDisplayLinkDelegate, @unchecked Sendabl
         let now = CACurrentMediaTime()
         let dt = Float(lastFrameTime > 0 ? min(now - lastFrameTime, 0.1) : 1.0 / 60)
         lastFrameTime = now
-        let layout = cfg.layout
+        let inOverview = cfg.overviewLayout != nil
+        let layout = cfg.overviewLayout ?? cfg.layout
 
         let nominal = 1.0 / Double(targetFPS)
         let viewDt = Float(lastTarget > 0 ? min(max(presentAt - lastTarget, nominal), 0.1) : nominal)
@@ -660,8 +662,9 @@ final class Compositor: NSObject, CAMetalDisplayLinkDelegate, @unchecked Sendabl
         yp2 = yp1; yp1 = ypNow
         lastHead = head
 
-        runCommands(layout: layout, mode: cfg.mode, now: now)
-        if !layout.panels.isEmpty { focus = min(focus, layout.panels.count - 1) }
+        // Keep the normal layout and anchor intact when showing a single system surface.
+        runCommands(layout: cfg.layout, mode: cfg.mode, now: now)
+        if !cfg.layout.panels.isEmpty { focus = min(focus, cfg.layout.panels.count - 1) }
 
         // Anchor animation (recenter / focus), smooth follow, or smart flick/edge-push.
         if cfg.mode != lastMode || !tracking { smart.reset() }
@@ -671,6 +674,8 @@ final class Compositor: NSObject, CAMetalDisplayLinkDelegate, @unchecked Sendabl
             let e = t * t * (3 - 2 * t)
             anchor = simd_slerp(anchorFrom, anchorTo, e)
             if t >= 1 { anchorAnimStart = 0; anchor = anchorTo }
+            smart.reset()
+        } else if inOverview {
             smart.reset()
         } else if cfg.mode == .smoothFollow, tracking {
             smoothFollow(head: head, layout: layout, lag: cfg.followLag, dt: dt)
@@ -689,18 +694,24 @@ final class Compositor: NSObject, CAMetalDisplayLinkDelegate, @unchecked Sendabl
         var viewRot: simd_quatf
         var gaze: Int?
         var gazeHit: (index: Int, uv: SIMD2<Float>)?
-        switch cfg.mode {
-        case .anchored, .smart, .smoothFollow:
-            viewRot = (tracking || !needsRecenter) ? head.inverse * anchor : simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
-            gazeHit = layout.hit(direction: viewRot.inverse.act(SIMD3(0, 0, -1)), margin: 0.03)
-            gaze = gazeHit?.index
-        case .headLocked:
-            let p = layout.panels.first { $0.index == focus }
-            let targetView = p.map { (layout.tiltRotation * SpatialMath.orientation(yaw: $0.yaw, pitch: 0)).inverse }
-                ?? simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
-            lockedView = simd_slerp(lockedView, targetView, min(1, dt * 12))
-            viewRot = lockedView
-            gaze = p?.index
+        if inOverview {
+            viewRot = simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
+            gaze = layout.panels.first?.index
+            cursorGlide = nil
+        } else {
+            switch cfg.mode {
+            case .anchored, .smart, .smoothFollow:
+                viewRot = (tracking || !needsRecenter) ? head.inverse * anchor : simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
+                gazeHit = layout.hit(direction: viewRot.inverse.act(SIMD3(0, 0, -1)), margin: 0.03)
+                gaze = gazeHit?.index
+            case .headLocked:
+                let p = layout.panels.first { $0.index == focus }
+                let targetView = p.map { (layout.tiltRotation * SpatialMath.orientation(yaw: $0.yaw, pitch: 0)).inverse }
+                    ?? simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
+                lockedView = simd_slerp(lockedView, targetView, min(1, dt * 12))
+                viewRot = lockedView
+                gaze = p?.index
+            }
         }
         // Tilt correction: rotate the picture about the viewing axis (clockwise for +).
         let viewNoRoll = viewRot
@@ -741,7 +752,7 @@ final class Compositor: NSObject, CAMetalDisplayLinkDelegate, @unchecked Sendabl
         // with no depth cues (both eyes see the same image) reads as the screens warping. A rotation
         // gives the exact parallax where you look and distorts nothing.
         var flatView = simd_float4x4(viewRot)
-        if cfg.neckModel, cfg.mode != .headLocked, !cfg.preview {
+        if !inOverview, cfg.neckModel, cfg.mode != .headLocked, !cfg.preview {
             let headInLayout = viewNoRoll.inverse                 // head orientation in the layout frame
             let t = headInLayout.act(Compositor.neckToEyes) - Compositor.neckToEyes   // eye offset (m)
             let u = headInLayout.act(SIMD3<Float>(0, 0, -1))      // where you look
@@ -841,7 +852,7 @@ final class Compositor: NSObject, CAMetalDisplayLinkDelegate, @unchecked Sendabl
         // Rolling scan-out: how far the view turns while the display lights the picture top to
         // bottom (one refresh). Only when the view really moves (the stabiliser holds it still for
         // tiny wobble), never in head-locked mode (the screens move with the head there).
-        if cfg.style.scanDirection != 0, tracking, cfg.mode != .headLocked {
+        if !inOverview, cfg.style.scanDirection != 0, tracking, cfg.mode != .headLocked {
             let t = min(max((viewSpeed - 2) / 6, 0), 1)
             let roll = simd_quatf(angle: -cfg.rollRadians, axis: SIMD3(0, 0, 1))
             scanRotation = roll.act(headRate) * Float(t * t * (3 - 2 * t)) * cfg.scanScale / Float(targetFPS)

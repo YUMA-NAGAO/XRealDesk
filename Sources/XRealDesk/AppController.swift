@@ -126,6 +126,8 @@ final class AppController: ObservableObject {
     private var directRender = true
     private var renderer: Renderer?
     private let cursor = CursorController()
+    private let overviewMonitor = OverviewMonitor()
+    private var overview: SystemOverview.Target?
     private let windows = WindowKeeper()
     private var tickCount = 0
     private var slowSeconds = 0
@@ -220,6 +222,7 @@ final class AppController: ObservableObject {
 
     private var glassesDisplayID: CGDirectDisplayID?
     private var arrangedKey: String?
+    private var plannedDockEdge: Arrangement.DockEdge?
     private var arrangeAttempts = 0
     private var extendAttempts = 0
     private var teardownWork: DispatchWorkItem?
@@ -529,6 +532,7 @@ final class AppController: ObservableObject {
                     Log.info("Glasses display went away")
                     noteDisplayDrop()
                 }
+                resetOverview()
                 glassesDisplayID = nil
                 glassesDisplayName = nil
                 cursor.guardDisplay = nil
@@ -630,6 +634,7 @@ final class AppController: ObservableObject {
         let slotsChanged = next != displaySlots
         let layoutChanged = newLayout != layout
         if slotsChanged {
+            resetOverview()
             displaySlots = next
             activeScreenCount = next.count
             pendingFocus = nil
@@ -748,6 +753,7 @@ final class AppController: ObservableObject {
     private func arrangeIfNeeded(glasses: CGDirectDisplayID?) {
         let ids = virtualDisplays.screens.map(\.id)
         let mac = displaySlots.first(where: \.isMacMain)
+        let dockEdge = DisplayConfigurator.dockEdge
         // Mac-only 1-screen mode: no virtual displays to arrange; only park glasses if needed.
         if ids.isEmpty {
             guard let glasses, mac != nil, CGDisplayIsOnline(glasses) != 0 else { return }
@@ -756,9 +762,11 @@ final class AppController: ObservableObject {
             arrangeAttempts += 1
             let origins = DisplayConfigurator.plannedOrigins(
                 virtualIDs: [], count: 1, rows: 1, pointSize: mac!.pointSize,
-                glasses: glasses, mainIndex: nil, includeMacScreen: true
+                glasses: glasses, mainIndex: nil, includeMacScreen: true, dockEdge: dockEdge
             )
             DisplayConfigurator.arrange(origins, protectBuiltIn: true)
+            lastPlannedOrigins = origins
+            plannedDockEdge = dockEdge
             arrangedKey = key
             return
         }
@@ -781,12 +789,13 @@ final class AppController: ObservableObject {
             mainIndex: (settings.glassesIsMain && !includeMac) ? centerPanelIndex() : nil,
             placement: settings.placement,
             customOffsets: settings.customOffsets,
-            includeMacScreen: includeMac
+            includeMacScreen: includeMac, dockEdge: dockEdge
         )
         let allowMainPivot = settings.glassesIsMain && !includeMac
         DisplayConfigurator.arrange(origins, protectBuiltIn: !allowMainPivot)
         arrangedKey = key
         lastPlannedOrigins = origins
+        plannedDockEdge = dockEdge
         // WindowServer places newly attached displays asynchronously and can override us; verify and retry.
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
             guard let self, self.arrangedKey == key else { return }
@@ -968,6 +977,7 @@ final class AppController: ObservableObject {
         displayGeneration += 1
         stopCaptures()
         virtualDisplays.destroyAll()
+        resetOverview()
         displaySlots = []
         activeScreenCount = 0
         windows.invalidateFocus()
@@ -1008,6 +1018,7 @@ final class AppController: ObservableObject {
 
     private func glassesTakenOff() {
         Log.info("Glasses taken off: pausing")
+        resetOverview()
         glassesOff = true
         glassesOffFace = true
         compositor?.stop()
@@ -1475,7 +1486,7 @@ final class AppController: ObservableObject {
             compositor?.setCursorMode(system: settings.useSystemCursor, visible: !settings.useSystemCursor)
             compositor?.setCursorScreen(target)
             compositor?.wake()
-            windows.focus(screen: target, displayID: slot.id, explicit: true)
+            if overview == nil { windows.focus(screen: target, displayID: slot.id, explicit: true) }
             hud(slot.isMacMain ? "Screen \(target + 1) · Mac" : "Screen \(target + 1)")
         } else {
             compositor?.wake()
@@ -1623,20 +1634,50 @@ final class AppController: ObservableObject {
     /// out. Limited to 3 repairs a minute so we never fight macOS in a loop.
     private func checkArrangement() {
         let ids = virtualDisplays.screens.map(\.id)
-        guard !ids.isEmpty, !lastPlannedOrigins.isEmpty, arrangedKey != nil, displaysStableFor > 3,
+        guard !lastPlannedOrigins.isEmpty, arrangedKey != nil, displaysStableFor > 3,
+              !glassesOff, glassesDisplayID.map({ CGDisplayIsActive($0) != 0 }) ?? !ids.isEmpty,
               ids.allSatisfy({ CGDisplayIsOnline($0) != 0 }) else { return }
         let arrangingInSystemSettings = NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.apple.systempreferences"
-        if DisplayConfigurator.virtualArrangementMatches(lastPlannedOrigins, virtualIDs: ids, glasses: glassesDisplayID) {
-            userRearranged = false
-            failedRepairs = 0
+        let matches = DisplayConfigurator.virtualArrangementMatches(
+            lastPlannedOrigins, virtualIDs: ids, glasses: glassesDisplayID)
+        if arrangingInSystemSettings {
+            userRearranged = !matches
             return
         }
-        // You're dragging screens around in System Settings → Displays: leave them alone, and when
-        // you're done, keep your layout (Custom) instead of snapping it back.
-        if arrangingInSystemSettings { userRearranged = true; return }
+        if matches {
+            userRearranged = false
+            failedRepairs = 0
+            // Dock changes need not trigger a display notification. Issue one output-only
+            // request. The next stable check verifies it and uses the bounded repair path
+            // below on failure, just like the initial arrangement.
+            let edge = DisplayConfigurator.dockEdge
+            if let g = glassesDisplayID, CGDisplayIsActive(g) != 0, !DisplayConfigurator.isMirrored(g),
+               edge != plannedDockEdge {
+                let home = DisplayConfigurator.homeDisplay(excluding: g)
+                let used = DisplayConfigurator.onlineDisplays().filter { $0 != g && CGDisplayIsActive($0) != 0 }
+                if let plannedHome = lastPlannedOrigins[home],
+                   let position = Arrangement.outputOrigin(size: CGDisplayBounds(g).size,
+                                                          beside: used.map { CGDisplayBounds($0) }, dock: edge) {
+                    lastPlannedOrigins[g] = Arrangement.savedOrigin(position, home: CGDisplayBounds(home).origin,
+                                                                  plannedHome: plannedHome)
+                    plannedDockEdge = edge
+                    DisplayConfigurator.arrange([g: position])
+                }
+            }
+            return
+        }
+        // Keep a manual arrangement, including the output in Mac-only mode. Do not
+        // change the user's virtual-screen settings when there are no virtual screens.
         if userRearranged {
             userRearranged = false
-            saveCurrentArrangement()
+            let home = DisplayConfigurator.homeDisplay(excluding: glassesDisplayID)
+            if let plannedHome = lastPlannedOrigins[home] {
+                for id in ids + (glassesDisplayID.map { [$0] } ?? []) {
+                    lastPlannedOrigins[id] = Arrangement.savedOrigin(CGDisplayBounds(id).origin,
+                        home: CGDisplayBounds(home).origin, plannedHome: plannedHome)
+                }
+            }
+            if !ids.isEmpty { saveCurrentArrangement() }
             hud("Kept your screen arrangement")
             return
         }
@@ -1648,6 +1689,18 @@ final class AppController: ObservableObject {
         if failedRepairs == 4 { Log.error("macOS keeps refusing the planned arrangement; leaving the screens where macOS puts them") }
         failedRepairs += 1
         arrangementRepairs.append(now)
+        // When only the output drifted, leave the virtual displays exactly where
+        // the user put them. Translate the saved origin back to live coordinates.
+        if let g = glassesDisplayID, let saved = lastPlannedOrigins[g],
+           DisplayConfigurator.virtualArrangementMatches(lastPlannedOrigins, virtualIDs: ids,
+                                                         glasses: g, checkOutput: false) {
+            let home = DisplayConfigurator.homeDisplay(excluding: g)
+            if let origin = lastPlannedOrigins[home] {
+                let position = Arrangement.savedOrigin(saved, home: origin, plannedHome: CGDisplayBounds(home).origin)
+                DisplayConfigurator.arrange([g: position])
+                return
+            }
+        }
         let actual = ids.map { "\($0)@\(CGDisplayBounds($0).origin)" }.joined(separator: " ")
         Log.info("macOS moved the glasses screens (\(actual)); putting them back")
         arrangedKey = nil
@@ -1742,6 +1795,49 @@ final class AppController: ObservableObject {
 
     // MARK: Main-thread tick (adaptive 60/30/5/1 Hz — cursor, 3-tier capture, zero-cost UI when hidden)
 
+    private func resetOverview() {
+        overviewMonitor.reset()
+        if overview != nil {
+            overview = nil
+            pushConfig()
+        }
+    }
+
+    /// Follow the actual system UI, including trackpad, F3 and hot-corner entry.
+    /// Do not activate another app or save the transient shrunken window positions.
+    private func updateOverview(_ state: OverviewMonitor.State) {
+        guard !preview, !glassesOff, glassesDisplayID != nil, calibration == nil,
+              compositor?.isRunning == true else { resetOverview(); return }
+        guard overview != nil || !state.surfaces.isEmpty else { return }
+        let pointer = CGEvent(source: nil).flatMap { event in
+            displaySlots.first { CGDisplayBounds($0.id).contains(event.location) }?.index
+        }
+        let now = CACurrentMediaTime()
+        var target = SystemOverview.target(surfaces: state.surfaces, populated: state.populated,
+                                           pointer: pointer, preferred: centerPanelIndex(), current: overview)
+        if let entry = target, entry != overview {
+            target = SystemOverview.interactiveTarget(
+                entry, pointer: pointer, surfaces: state.surfaces,
+                dragging: NSEvent.pressedMouseButtons != 0 || PointerActivity.buttonsDown
+            ) {
+                guard let slot = displaySlots.first(where: { $0.index == entry.index }) else { return false }
+                return cursor.moveCursor(toScreen: slot.id, now: now)
+            }
+        }
+        guard target != overview else { return }
+        overview = target
+        pendingFocus = nil
+        windows.invalidateFocus()
+        cursor.holdGaze(until: now + 0.6)
+        if let target {
+            Log.info("Overview: \(target.kind) on screen \(target.index + 1)")
+        } else {
+            Log.info("Overview closed")
+        }
+        pushConfig()
+        wakeUI()
+    }
+
     private func tick() {
         guard let compositor else { return }
         let out = compositor.output
@@ -1749,9 +1845,12 @@ final class AppController: ObservableObject {
         if now - lastTickAt > 0.6 { watchdogArmedAt = now }
         lastTickAt = now
         lastGaze = out.gaze
+        if !preview, glassesDisplayID != nil, !glassesOff, calibration == nil, compositor.isRunning {
+            overviewMonitor.check(now: now, slots: displaySlots) { [weak self] in self?.updateOverview($0) }
+        } else if overview != nil { resetOverview() }
         let screens = slotScreenList
         let cursorIndex = cursor.tick(now: now, screens: screens,
-                                      gazeIndex: compositor.isRunning && !glassesOff && calibration == nil ? out.gaze : nil)
+                                      gazeIndex: compositor.isRunning && !glassesOff && calibration == nil && overview == nil ? out.gaze : nil)
         if let cal = calibration {
             if glassesOff { cal.cancel() } else {
                 let g = SIMD2(SpatialMath.degrees(out.viewYawPitch.x), SpatialMath.degrees(out.viewYawPitch.y))
@@ -1819,7 +1918,7 @@ final class AppController: ObservableObject {
                 c.matchSize(CGSize(width: (px.width * captureScale).rounded(), height: (px.height * captureScale).rounded()))
             }
             if checkHealth { c.checkHealth(now: now) }
-            let isGazed = !out.tracking || out.gaze == c.index || cursorIndex == c.index || !throttle
+            let isGazed = overview?.index == c.index || !out.tracking || out.gaze == c.index || cursorIndex == c.index || !throttle
             if isGazed { lastGazedAt[c.index] = now; lastNearView[c.index] = now }
             else if out.nearView.contains(c.index) { lastNearView[c.index] = now }
 
@@ -1846,7 +1945,7 @@ final class AppController: ObservableObject {
 
         // Live 120 Hz cursor visibility (click/drag/scroll/warp aware) + OS cursor failsafe mode.
         let sysCursor = settings.useSystemCursor
-        let visible = !sysCursor && CursorPolicy.isVisible(lastWarp: cursor.lastWarpAt, now: now)
+        let visible = !sysCursor && (overview != nil || CursorPolicy.isVisible(lastWarp: cursor.lastWarpAt, now: now))
         if visible != cursorVisible { cursorVisible = visible }
         compositor.setCursorMode(system: sysCursor, visible: visible)
         updateCursorImage(now: now, moved: mouseMoving)
@@ -1901,7 +2000,7 @@ final class AppController: ObservableObject {
         tickCount += 1
         let screensUp = !displaySlots.isEmpty && glassesDisplayID != nil || preview
         let typing = sinceKey < 1.5
-        if screensUp, everyWindowCheck.due(now), !typing {
+        if screensUp, overview == nil, everyWindowCheck.due(now), !typing {
             let front = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
             let since = now - lastWindowLook
             let changed = front != lastFrontPID
@@ -1950,6 +2049,10 @@ final class AppController: ObservableObject {
         let useEcoShader = settings.ecoShader || thermal.forceEcoShader
         var c = Compositor.Config()
         c.layout = layout
+        if let overview, let slot = displaySlots.first(where: { $0.index == overview.index }) {
+            c.overviewLayout = SystemOverview.layout(index: slot.index, size: slot.pointSize,
+                                                      calibration: hid.calibration)
+        }
         c.style = Renderer.Style(sharpen: effectiveSharpen, cornerRadius: Float(settings.cornerRadius),
                                  supersample: effectiveSupersample, lensCorrection: settings.lensCorrection,
                                  sharpDownsample: sharpDownsample, subpixel: effectiveSubpixel,

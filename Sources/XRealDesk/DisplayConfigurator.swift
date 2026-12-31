@@ -182,6 +182,12 @@ enum DisplayConfigurator {
         return physical.first { CGDisplayIsBuiltin($0) != 0 } ?? physical.first ?? main
     }
 
+    /// Read-only. Do not change Dock settings or restart the Dock.
+    static var dockEdge: Arrangement.DockEdge {
+        let value = CFPreferencesCopyAppValue("orientation" as CFString, "com.apple.dock" as CFString)
+        return Arrangement.DockEdge(orientation: value as? String)
+    }
+
     /// Desired global positions (CG coordinates, y down) for our virtual displays and (optionally)
     /// the glasses display. The physical Mac display is read as a fixed anchor and is NEVER moved
     /// when `includeMacScreen == true`.
@@ -189,64 +195,56 @@ enum DisplayConfigurator {
                                glasses: CGDirectDisplayID?, mainIndex: Int?,
                                placement: ScreenPlacement = .above,
                                customOffsets: [Int: CGPoint] = [:],
-                               includeMacScreen: Bool = false) -> [CGDirectDisplayID: CGPoint] {
+                               includeMacScreen: Bool = false, dockEdge: Arrangement.DockEdge) -> [CGDirectDisplayID: CGPoint] {
         let homeID = homeDisplay(excluding: glasses)
         let home = CGDisplayBounds(homeID)
         var out: [CGDirectDisplayID: CGPoint] = [:]
+        let physical = onlineDisplays().filter { !VirtualDisplayManager.isVirtual($0) && $0 != glasses }
+        let fixed = physical.filter { CGDisplayIsActive($0) != 0 || CGDisplayIsAsleep($0) != 0 }.map { CGDisplayBounds($0) }
+        func parkOutput(virtualOrigins: [CGPoint]) {
+            guard let glasses, CGDisplayIsBuiltin(glasses) == 0 else { return }
+            let occupied = fixed + virtualOrigins.map { CGRect(origin: $0, size: pointSize) }
+            out[glasses] = Arrangement.outputOrigin(size: CGDisplayBounds(glasses).size,
+                                                     beside: occupied, dock: dockEdge)
+        }
 
         if includeMacScreen {
             // Keep the physical Mac display fixed at its current origin (`home.origin`) and place
             // virtual screens adjacent to it matching the visual glasses layout.
             out[homeID] = home.origin
-            var rects: [CGDirectDisplayID: CGRect] = [homeID: home]
-            let size = CGSize(width: pointSize.width.rounded(), height: pointSize.height.rounded())
             let origins = Arrangement.macInclusiveOrigins(
                 home: home, count: count, rows: rows, screenSize: pointSize, includeMacScreen: true
             )
-            for (id, o) in zip(virtualIDs, origins) {
-                out[id] = o
-                rects[id] = CGRect(origin: o, size: size)
-            }
-            if let glasses, CGDisplayIsBuiltin(glasses) == 0 {
-                // Park the glasses display bottom-left beyond the leftmost screen so the pointer
-                // stays off it; CursorController guards its bounds.
-                let leftmost = rects.values.min { ($0.minX, -$0.maxY) < ($1.minX, -$1.maxY) } ?? home
-                let gb = CGDisplayBounds(glasses)
-                out[glasses] = CGPoint(x: leftmost.minX - gb.width, y: leftmost.maxY - gb.height)
-            }
+            for (id, o) in zip(virtualIDs, origins) { out[id] = o }
+            parkOutput(virtualOrigins: origins)
             return out
         }
 
-        let physical = onlineDisplays().filter { !VirtualDisplayManager.isVirtual($0) && $0 != glasses }
         for id in physical { out[id] = CGDisplayBounds(id).origin }
 
         // Legacy mode: virtual screens as a grid against the chosen side of the Mac.
         let origins = Arrangement.gridOrigins(home: home, count: count, rows: rows, screenSize: pointSize,
                                               placement: placement, customOffsets: customOffsets)
         for (i, id) in virtualIDs.enumerated() where i < origins.count { out[id] = origins[i] }
-        if let glasses, CGDisplayIsBuiltin(glasses) == 0 {
-            let minX = out.values.map(\.x).min() ?? home.minX
-            let gb = CGDisplayBounds(glasses)
-            out[glasses] = CGPoint(x: minX - gb.width, y: home.maxY - gb.height)
-        }
+        parkOutput(virtualOrigins: origins)
         if let mainIndex, virtualIDs.indices.contains(mainIndex), let pivot = out[virtualIDs[mainIndex]] {
             for (id, p) in out { out[id] = CGPoint(x: p.x - pivot.x, y: p.y - pivot.y) }
         }
         return out
     }
 
-    /// True if every virtual display sits where planned relative to the home display
+    /// True if the output and every virtual display sit where planned relative to the home display
     /// (missing planned IDs fail closed instead of matching).
     static func virtualArrangementMatches(_ origins: [CGDirectDisplayID: CGPoint], virtualIDs: [CGDirectDisplayID],
-                                          glasses: CGDirectDisplayID?) -> Bool {
+                                          glasses: CGDirectDisplayID?, checkOutput: Bool = true) -> Bool {
         let homeID = homeDisplay(excluding: glasses)
         guard let homePlanned = origins[homeID] else { return false }
         let homeActual = CGDisplayBounds(homeID).origin
-        return virtualIDs.allSatisfy { id in
+        let outputs = virtualIDs + (checkOutput ? glasses.map { [$0] } ?? [] : [])
+        return outputs.allSatisfy { id in
             guard let p = origins[id] else { return false }
             let b = CGDisplayBounds(id).origin
-            return abs((b.x - homeActual.x) - (p.x - homePlanned.x)) <= 2
-                && abs((b.y - homeActual.y) - (p.y - homePlanned.y)) <= 2
+            return Arrangement.matches(p, actual: b, home: homeActual, plannedHome: homePlanned)
         }
     }
 

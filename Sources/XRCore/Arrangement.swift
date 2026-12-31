@@ -8,6 +8,45 @@ public enum ScreenPlacement: String, CaseIterable, Identifiable, Sendable {
 }
 
 public enum Arrangement {
+    public enum DockEdge: String, CaseIterable, Sendable {
+        case left, right, bottom, top
+
+        public init(orientation: String?) {
+            self = orientation.flatMap(Self.init(rawValue:)) ?? .bottom
+        }
+    }
+
+    /// Park the output opposite the Dock. Touch an actual neighbour, not a possibly
+    /// empty corner of the bounding box of a staggered or multi-row arrangement.
+    public static func outputOrigin(size: CGSize, beside screens: [CGRect], dock: DockEdge) -> CGPoint? {
+        guard size.width > 0, size.height > 0, size.width.isFinite, size.height.isFinite else { return nil }
+        let valid = screens.filter { !$0.isEmpty && !$0.isInfinite && $0.minX.isFinite && $0.minY.isFinite }
+        switch dock {
+        case .left:
+            guard let r = valid.max(by: { ($0.maxX, $0.maxY) < ($1.maxX, $1.maxY) }) else { return nil }
+            return CGPoint(x: r.maxX, y: r.maxY - size.height)
+        case .right:
+            guard let r = valid.min(by: { ($0.minX, -$0.maxY) < ($1.minX, -$1.maxY) }) else { return nil }
+            return CGPoint(x: r.minX - size.width, y: r.maxY - size.height)
+        case .bottom:
+            guard let r = valid.min(by: { ($0.minY, -$0.width, $0.minX) < ($1.minY, -$1.width, $1.minX) }) else { return nil }
+            return CGPoint(x: (r.midX - size.width / 2).rounded(), y: r.minY - size.height)
+        case .top:
+            guard let r = valid.max(by: { ($0.maxY, $0.width, $0.minX) < ($1.maxY, $1.width, $1.minX) }) else { return nil }
+            return CGPoint(x: (r.midX - size.width / 2).rounded(), y: r.maxY)
+        }
+    }
+
+    /// The main display (and thus the global origin) can change after the plan was built.
+    public static func savedOrigin(_ position: CGPoint, home: CGPoint, plannedHome: CGPoint) -> CGPoint {
+        CGPoint(x: position.x - home.x + plannedHome.x, y: position.y - home.y + plannedHome.y)
+    }
+
+    public static func matches(_ requested: CGPoint, actual: CGPoint, home: CGPoint, plannedHome: CGPoint) -> Bool {
+        let position = savedOrigin(actual, home: home, plannedHome: plannedHome)
+        return abs(position.x - requested.x) <= 2 && abs(position.y - requested.y) <= 2
+    }
+
     /// Top-left origins (macOS global points, y down) for the glasses screens: a grid like the one
     /// you see in the glasses (row 0 = bottom row), placed against `placement`'s side of `home`.
     /// `customOffsets` (per screen, from home's top-left) are used for `.custom`.

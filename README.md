@@ -1,27 +1,28 @@
 <p align="center"><img src="docs/readme-banner.png" width="100%" alt="XRealDesk · Your Mac screens, in your glasses."></p>
-<p align="center"><a href="https://github.com/PlunderStruck/XRealDesk/releases/download/v1.0.0/XRealDesk-1.0.0-macOS.zip"><img src="docs/download-mac.png" width="297" alt="Download XRealDesk for Mac"></a><br><sub>macOS 14 or later · Apple silicon and Intel · <a href="#compatibility">Check your glasses</a></sub></p>
 
-## Install
+## XRealDesk 1.2.2
 
-<table>
-<tr><td><strong>1</strong></td><td>Double-click the downloaded ZIP.</td></tr>
-<tr><td><strong>2</strong></td><td>Drag <strong>XRealDesk</strong> into <strong>Applications</strong>.</td></tr>
-<tr><td><strong>3</strong></td><td>Open <strong>XRealDesk</strong> from Applications.</td></tr>
-</table>
+This fork of [PlunderStruck/XRealDesk](https://github.com/PlunderStruck/XRealDesk) includes the Mac display in the workspace by default. It also includes the M1 Eco rendering changes and a fix for Mission Control and Launchpad.
 
-<details>
-<summary><strong>If macOS can’t verify XRealDesk</strong></summary>
+### Mission Control and Launchpad
 
-This release hasn’t been notarized by Apple. If you trust this download, go to **System Settings → Privacy & Security** and choose **Open Anyway** for XRealDesk.
+- Leave the Dock where you like it. XRealDesk places its glasses output on the opposite side of the desktop without changing macOS preferences.
+- Open Mission Control with **Control + ↑** or your usual gesture. The glasses temporarily center the selected display, including the Spaces bar. Move the pointer to another display to see its windows.
+- On macOS versions with Launchpad, open it as usual. The glasses center the display containing the app grid. Close either overview to return to the normal layout.
 
-If that option is unavailable, run these commands in **Terminal** to clear the download warning for XRealDesk and open the app.
+Detection uses full-screen Dock window layers observed on macOS 15. It depends on how macOS draws these views and may need updates on other versions. The placement tests cover all four edges, including a simulated top Dock.
+
+## Install from source
+
+Use Xcode with the macOS SDK. Run these commands from the repository root.
 
 ```sh
-xattr -d com.apple.quarantine /Applications/XRealDesk.app
-open /Applications/XRealDesk.app
+swift build -c release
+.build/release/xrcheck
+bash scripts/build-app.sh
 ```
 
-</details>
+Quit XRealDesk, drag `build/XRealDesk.app` to Applications and open it. macOS may ask you to grant Screen Recording again after a local rebuild.
 
 > [!TIP]
 > Plug in your glasses. If macOS asks whether to mirror or extend your screen, choose **Mirror**. XRealDesk switches to extended mode automatically and sets up your virtual screens.
@@ -30,7 +31,7 @@ open /Applications/XRealDesk.app
 
 ## Your first workspace
 
-- **Move a window into the glasses.** By default, the virtual displays sit above your Mac screen. Drag a window through the top edge. To change the crossing edge, open **Settings → Screens**.
+- **Move a window between displays.** With **Include Mac screen** enabled, one screen shows your Mac and two screens add a virtual display. Check the arrangement under **Settings → Screens**.
 - **Accessibility (optional).** Allow it during setup if you want XRealDesk to restore window positions and focus the window you look at.
 - **Choose a layout.** Click the glasses icon in the menu bar or press **Control + Option + X**. Pick a single wide display, a row of screens, or a grid. Click a screen in the 3D view to bring it in front of you.
 - **Recenter.** Look straight ahead and press **Control + Option + R**. Reopen the setup assistant from the wand in the control panel to adjust alignment.
@@ -128,17 +129,7 @@ which gives the smoothest text at some GPU cost. **Text sharpening** helps when 
 The IMU protocol comes from the community reverse-engineering in
 [nrealAirLinuxDriver](https://gitlab.com/TheJackiMonster/nrealAirLinuxDriver). XRealDesk talks to the glasses directly and doesn't need the XREAL SDK or any driver.
 
-## Build from source
-
-From the repository root, with the Swift toolchain installed:
-
-```sh
-./scripts/make-signing-cert.sh     # Once, to keep permissions across local rebuilds
-./scripts/build-app.sh --install
-open /Applications/XRealDesk.app
-```
-
-### Development commands
+## Development commands
 
 ```sh
 swift build                                  # debug build

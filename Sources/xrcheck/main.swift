@@ -538,6 +538,105 @@ func unitChecks() {
         }
     }
 
+    print("v1.2.2 Dock placement & system overviews")
+    do {
+        typealias Edge = Arrangement.DockEdge
+        typealias UI = SystemOverview
+        let home = CGRect(x: 0, y: 0, width: 2048, height: 1280)
+        let virtual = CGRect(x: 2048, y: 190, width: 1600, height: 900)
+        let air = CGSize(width: 1920, height: 1080)
+        let pair = [home, virtual]
+        check(Edge(orientation: nil) == .bottom && Edge(orientation: "unknown") == .bottom,
+              "unspecified Dock defaults to bottom")
+        check(Arrangement.outputOrigin(size: air, beside: pair, dock: .left) == CGPoint(x: 3648, y: 10),
+              "left Dock stays on Mac with a virtual display to the right")
+        check(Arrangement.outputOrigin(size: .zero, beside: pair, dock: .left) == nil &&
+              Arrangement.outputOrigin(size: air, beside: [], dock: .top) == nil, "ignore missing displays")
+        for edge in Edge.allCases {
+            let staggered = pair + [CGRect(x: -1600, y: 0, width: 1600, height: 900),
+                                    CGRect(x: 1200, y: -900, width: 1600, height: 900)]
+            for rects in [[home], pair, staggered] {
+                let pos = Arrangement.outputOrigin(size: air, beside: rects, dock: edge)!
+                let output = CGRect(origin: pos, size: air)
+                let opposite = rects.allSatisfy { r -> Bool in
+                    switch edge {
+                    case .left: return output.minX >= r.maxX
+                    case .right: return output.maxX <= r.minX
+                    case .top: return output.minY >= r.maxY
+                    case .bottom: return output.maxY <= r.minY
+                    }
+                }
+                let attached = rects.contains {
+                    let dx = min($0.maxX, output.maxX) - max($0.minX, output.minX)
+                    let dy = min($0.maxY, output.maxY) - max($0.minY, output.minY)
+                    return dx == 0 && dy > 0 || dy == 0 && dx > 0
+                }
+                check(opposite && attached && output.integral == output &&
+                      Arrangement.outputOrigin(size: air, beside: rects.reversed(), dock: edge) == pos,
+                      "\(edge) Dock, \(rects.count) displays: attached, no overlap, deterministic")
+            }
+        }
+        let requested = CGPoint(x: 3648, y: 10)
+        let liveHome = CGPoint(x: 320, y: -90), plannedHome = CGPoint(x: -1600, y: 100)
+        let planned = Arrangement.savedOrigin(requested, home: liveHome, plannedHome: plannedHome)
+        check(planned == CGPoint(x: 1728, y: 200), "save a manual output position relative to home")
+        check(!Arrangement.matches(planned, actual: .zero, home: liveHome, plannedHome: plannedHome),
+              "unapplied output move remains eligible for repair")
+        check(Arrangement.matches(planned, actual: requested, home: liveHome, plannedHome: plannedHome),
+              "accept a delayed position after WindowServer applies it")
+        check(Arrangement.matches(planned, actual: planned, home: plannedHome, plannedHome: plannedHome),
+              "manual output survives main display changes without virtual screens")
+        check(Arrangement.savedOrigin(planned, home: plannedHome, plannedHome: liveHome) == requested,
+              "restore only the displaced output using the manual plan")
+        check(UI.detect(dockLayers: [20, 18]) == .missionControl &&
+              UI.detect(dockLayers: [27, 29]) == .launchpad &&
+              UI.detect(dockLayers: [20]) == nil && UI.detect(dockLayers: [24, 27]) == nil,
+              "recognize full-screen Dock pairs only")
+        let mc: [Int: UI] = [0: .missionControl, 1: .missionControl]
+        let target = UI.target(surfaces: mc, populated: [0], pointer: 1, preferred: 0, current: nil)
+        check(target == UI.Target(.missionControl, index: 0), "enter on a populated screen from an empty one")
+        let desired = UI.Target(.missionControl, index: 0)
+        let here = UI.Target(.missionControl, index: 1)
+        var attempts = 0
+        check(UI.interactiveTarget(desired, pointer: 1, surfaces: mc, dragging: true,
+              move: { attempts += 1; return true }) == here && attempts == 0, "do not warp during a drag")
+        check(UI.interactiveTarget(desired, pointer: 1, surfaces: mc, dragging: false,
+              move: { false }) == here, "follow pointer on warp failure")
+        check(UI.interactiveTarget(desired, pointer: 1, surfaces: mc, dragging: false,
+              move: { true }) == desired, "successful move makes the populated screen interactive")
+        check(UI.interactiveTarget(desired, pointer: 1, surfaces: [0: .missionControl], dragging: false,
+              move: { false }) == nil, "defer if the Mission Control surface under the pointer disappears")
+        let launch = UI.Target(.launchpad, index: 0)
+        let lp: [Int: UI] = [0: .launchpad]
+        check(UI.interactiveTarget(launch, pointer: 1, surfaces: lp, dragging: true,
+              move: { attempts += 1; return true }) == nil && attempts == 0, "defer Launchpad during a drag")
+        check(UI.interactiveTarget(launch, pointer: 1, surfaces: lp, dragging: false,
+              move: { false }) == nil, "defer Launchpad on cursor move failure")
+        check(UI.interactiveTarget(launch, pointer: 1, surfaces: lp, dragging: false,
+              move: { true }) == launch, "show Launchpad on successful retry")
+        check(UI.target(surfaces: mc, populated: [0,1], pointer: 1, preferred: 0, current: nil)?.index == 1,
+              "enter on the screen under the pointer when both have windows")
+        check(UI.target(surfaces: mc, populated: [0], pointer: 1, preferred: 0, current: target)?.index == 1,
+              "follow pointer across displays during overview")
+        check(UI.target(surfaces: [0: .missionControl, 1: .launchpad], populated: [0], pointer: 0,
+                        preferred: 0, current: target) == UI.Target(.launchpad, index: 1),
+              "Launchpad selects its real display during a transition")
+        check(UI.target(surfaces: [:], populated: [], pointer: 1, preferred: 0, current: target) == nil,
+              "close when the system surfaces disappear")
+        var cal = GlassesCalibration()
+        cal.centerX -= 44; cal.centerY += 30
+        for size in [home.size, virtual.size, CGSize(width: 3440, height: 1440), CGSize(width: 800, height: 1200)] {
+            let view = UI.layout(index: 2, size: size, calibration: cal)!
+            let panel = view.panels[0]
+            let half = panel.size / (2 * view.distance) * SIMD2(cal.focalX, cal.focalY)
+            check(view.panels.count == 1 && view.hit(direction: SIMD3(0,0,-1))?.index == 2 &&
+                  near(panel.size.x / panel.size.y, Float(size.width / size.height), 1e-5) &&
+                  half.x <= min(cal.centerX, cal.resolution.x - cal.centerX) &&
+                  half.y <= min(cal.centerY, cal.resolution.y - cal.centerY),
+                  "fit entire overview at \(Int(size.width))x\(Int(size.height)) without remapping capture")
+        }
+    }
+
     print("v1.2.1 mac-inclusive arrangement & slot mapping")
     do {
         typealias T = Arrangement.Target
