@@ -127,6 +127,8 @@ final class Renderer {
     var presentTarget: CFTimeInterval = 0
     private var frameIndex: UInt32 = 0
     private var mipGamma: [Int: MTLTexture] = [:]
+    // Render-thread scratch. Keep the buckets between frames, never the texture references.
+    private var gammaTextures: [Int: MTLTexture] = [:]
     private let sampler: MTLSamplerState
     private let linearSampler: MTLSamplerState
     private var eyeTextures: [MTLTexture?] = [nil, nil]
@@ -306,7 +308,7 @@ final class Renderer {
         //    blits for panels outside the view frustum (saves up to 5.1 GB/s per off-screen HiDPI panel).
         var retained: [DisplayCapture.Frame] = []
         var textures: [Int: MTLTexture] = [:]
-        var gammaTextures: [Int: MTLTexture] = [:]
+        defer { gammaTextures.removeAll(keepingCapacity: true) }
         let pxPerRad = eyes[0].intrinsics.focal.x * out.x / eyes[0].intrinsics.calibrated.x * ss / (style.direct ? ss : 1)
         var fresh: [(Int, DisplayCapture.Frame)] = []
         for p in panels {
