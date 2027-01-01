@@ -1,6 +1,6 @@
 <p align="center"><img src="docs/readme-banner.png" width="100%" alt="XRealDesk · Your Mac screens, in your glasses."></p>
 
-## XRealDesk 1.2.3 candidate
+## XRealDesk 1.2.3
 
 This fork of [PlunderStruck/XRealDesk](https://github.com/PlunderStruck/XRealDesk) includes the Mac display in the workspace by default. It also includes the M1 Eco rendering changes and a fix for Mission Control and Launchpad.
 
@@ -16,12 +16,12 @@ Detection uses full-screen Dock window layers observed on macOS 15. It depends o
 
 ## Install from source
 
-Use Xcode with the macOS SDK. Run these commands from the repository root.
+Use Xcode with the macOS SDK. [Download the 1.2.3 source ZIP](https://github.com/YUMA-NAGAO/XRealDesk/archive/refs/tags/v1.2.3.zip), unzip it and run these commands from the repository root.
 
 ```sh
 bash scripts/make-signing-cert.sh  # once, on the Mac you build on
 swift build -c release
-.build/release/xrcheck
+.build/release/xrcheck testdata/air2pro-calibration.json
 bash scripts/build-app.sh --install
 ```
 
@@ -32,7 +32,7 @@ The optional one-time setup creates a non-exportable code-signing key in your lo
 Use kits only for your own local builds. An initial install without a local identity can verify bundle integrity but cannot authenticate the publisher. These local kits are not Developer ID releases. If macOS blocks a downloaded kit, build from trusted source locally. The installer preserves Gatekeeper protections and moves replaced versions to the Trash for recovery.
 
 > [!TIP]
-> Plug in your glasses. If macOS asks whether to mirror or extend your screen, choose **Mirror**. XRealDesk switches to extended mode automatically and sets up your virtual screens.
+> Plug in your glasses. Keep the Mac as the main display. If the Mac is mirroring the glasses, quit and reopen XRealDesk. If the screens still mirror each other, choose **Extended display** for the glasses in System Settings → Displays.
 >
 > Allow **Screen Recording** when prompted so XRealDesk can display your windows.
 
@@ -137,6 +137,10 @@ The IMU protocol comes from the community reverse-engineering in
 [nrealAirLinuxDriver](https://gitlab.com/TheJackiMonster/nrealAirLinuxDriver). XRealDesk talks to the glasses directly and doesn't need the XREAL SDK or any driver.
 
 ## Testing the overview renderer
+
+We tested 1.2.3 on macOS 15 with XREAL Air glasses and the Dock on the left. Mission Control and Launchpad appeared in the glasses with the pointer on either the Mac or a virtual display. After Mission Control stayed open for about 15 seconds, the normal view returned within a second of closing it.
+
+A second build with a different build number and the same local signing key retained both Screen Recording and Accessibility access. To check update compatibility on your Mac, run `bash scripts/check-local-signing.sh` after building a locally signed app. The script tests copies in a temporary folder.
 
 Run `bash scripts/check-overview.sh` from a logged-in macOS session. It opens a small temporary Metal window with synthetic content. It checks transitions between normal rendering, Mission Control and Launchpad, including missing drawables and shutdown during a pending frame. It leaves the installed app and screen recording permissions untouched.
 
