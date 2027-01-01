@@ -1,8 +1,35 @@
+import Metal
 import simd
 
 /// The renderer's Metal shaders and the GPU-side structs of the direct renderer, in XRCore so the
 /// self-checks (xrcheck) compile and run exactly what the app runs.
 public enum RendererShaders {
+    /// Compile both filters once. A runtime branch inside the sampling loop slows down softer settings.
+    public struct DirectPipelines {
+        public let standard: MTLRenderPipelineState
+        public let fullStrength: MTLRenderPipelineState?
+
+        public init(library: MTLLibrary, pixelFormat: MTLPixelFormat) throws {
+            let descriptor = MTLRenderPipelineDescriptor()
+            descriptor.vertexFunction = library.makeFunction(name: "warpVertex")
+            descriptor.colorAttachments[0].pixelFormat = pixelFormat
+            func make(fullStrength: Bool) throws -> MTLRenderPipelineState {
+                var enabled = fullStrength
+                let constants = MTLFunctionConstantValues()
+                constants.setConstantValue(&enabled, type: .bool, index: 0)
+                descriptor.fragmentFunction = try library.makeFunction(name: "directFragment", constantValues: constants)
+                return try library.device.makeRenderPipelineState(descriptor: descriptor)
+            }
+            standard = try make(fullStrength: false)
+            fullStrength = try? make(fullStrength: true)
+        }
+
+        public func select(subpixel: Float, strength: Float) -> MTLRenderPipelineState {
+            if subpixel > 0.5, strength >= 1, let fullStrength { return fullStrength }
+            return standard
+        }
+    }
+
     public struct DirectPanel {
         public var arcCenter: Float, height: Float, width: Float, panelHeight: Float
         public var highlight: Float, dim: Float, hasTexture: Float, hasCursor: Float
@@ -425,6 +452,8 @@ public enum RendererShaders {
         return c;
     }
 
+    constant bool fullStrengthSubpixel [[function_constant(0)]];
+
     // Subpixel rendering (as ClearType does): each pixel is three colored lights side by side, so each
     // channel is sampled at its own light's position, a third of a pixel apart. That roughly triples
     // the detail across the stripes for text edges. A 1-2-1 blend over neighbouring subpixel
@@ -434,12 +463,15 @@ public enum RendererShaders {
         float2 step = (mode <= 2 ? duvx : duvy) / 3.0;        // one subpixel, in UV
         float order = (mode == 1 || mode == 3) ? 1.0 : -1.0;   // red on the low side for RGB
         float3 s[5];
-        for (int k = 0; k < 5; k++) {
+        // At full strength the two outer samples have zero weight for every channel.
+        int first = fullStrengthSubpixel ? 1 : 0;
+        for (int k = first; k < 5 - first; k++) {
             float2 q = clamp(uv + step * float(k - 2), 0.0, 1.0);
             s[k] = catmullRom(tex, smp, q, texSize);
         }
         // Red sits one subpixel toward the low side (RGB) or high side (BGR), blue opposite.
         int r = order > 0 ? 1 : 3, b = order > 0 ? 3 : 1;
+        if (fullStrengthSubpixel) return float3(s[r].r, s[2].g, s[b].b);
         // Strength 0: 1-2-1 blend with the neighbouring subpixels. 1: only the channel's own subpixel.
         float side = 0.25 * (1.0 - clamp(strength, 0.0, 1.0)), mid = 1.0 - 2.0 * side;
         float red = side * s[r - 1].r + mid * s[r].r + side * s[r + 1].r;

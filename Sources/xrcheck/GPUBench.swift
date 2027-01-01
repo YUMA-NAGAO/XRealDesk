@@ -8,11 +8,8 @@ import XRCore
 func gpuBench() {
     guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue(),
           let lib = try? device.makeLibrary(source: RendererShaders.source, options: nil) else { print("no Metal"); return }
-    let pd = MTLRenderPipelineDescriptor()
-    pd.vertexFunction = lib.makeFunction(name: "warpVertex")
-    pd.fragmentFunction = lib.makeFunction(name: "directFragment")
-    pd.colorAttachments[0].pixelFormat = .bgra8Unorm_srgb
-    let pipe = try! device.makeRenderPipelineState(descriptor: pd)
+    let direct = try! RendererShaders.DirectPipelines(library: lib, pixelFormat: .bgra8Unorm_srgb)
+    if direct.fullStrength == nil { print("Full-strength subpixel pipeline unavailable, using the standard filter") }
     let sd = MTLSamplerDescriptor(); sd.minFilter = .linear; sd.magFilter = .linear; sd.mipFilter = .linear
     sd.maxAnisotropy = 16; sd.sAddressMode = .clampToEdge; sd.tAddressMode = .clampToEdge
     let ld = MTLSamplerDescriptor(); ld.minFilter = .linear; ld.magFilter = .linear
@@ -74,6 +71,7 @@ func gpuBench() {
             cornerRadius: 0.018, sharpen: 0.8, quality: 2, panelCount: Float(panels.count),
             subpixel: 1, subpixelStrength: 1, frame: 0, motion: 0, dither: 1)
         configure(&u)
+        let pipe = direct.select(subpixel: u.subpixel, strength: u.subpixelStrength)
         var gp = panels
         var ms: [Double] = []
         for f in 0..<70 {
@@ -96,6 +94,7 @@ func gpuBench() {
     }
     print("GPU per glasses frame, 2 screens, 33°, curve 1 (your layout):")
     time("HiDPI LINEAR (like captures), yours, still", screens: hiLinear) { _ in }
+    time("HiDPI LINEAR, subpixel strength 0.5, still", screens: hiLinear) { $0.subpixelStrength = 0.5 }
     time("HiDPI LINEAR, yours, turning", screens: hiLinear) { $0.motion = 1 }
     time("HiDPI LINEAR, yours, easing", screens: hiLinear) { $0.motion = 0.5 }
     time("HiDPI LINEAR, quality 1, still", screens: hiLinear) { $0.quality = 1; $0.subpixel = 0 }

@@ -114,7 +114,7 @@ final class Renderer {
     private let queue: MTLCommandQueue
     private let pipeline: MTLRenderPipelineState
     private let warpPipeline: MTLRenderPipelineState
-    private let directPipeline: MTLRenderPipelineState
+    private let directPipelines: RendererShaders.DirectPipelines
     private let directEcoPipeline: MTLRenderPipelineState
     private let dummyTexture: MTLTexture
     private var cursorGammaTexture: MTLTexture?
@@ -167,11 +167,10 @@ final class Renderer {
             wd.fragmentFunction = lib.makeFunction(name: "warpFragment")
             wd.colorAttachments[0].pixelFormat = pixelFormat
             warpPipeline = try device.makeRenderPipelineState(descriptor: wd)
-            let dd = MTLRenderPipelineDescriptor()
-            dd.vertexFunction = lib.makeFunction(name: "warpVertex")
-            dd.fragmentFunction = lib.makeFunction(name: "directFragment")
-            dd.colorAttachments[0].pixelFormat = pixelFormat
-            directPipeline = try device.makeRenderPipelineState(descriptor: dd)
+            directPipelines = try RendererShaders.DirectPipelines(library: lib, pixelFormat: pixelFormat)
+            if directPipelines.fullStrength == nil {
+                Log.info("Full-strength subpixel pipeline unavailable, using the standard filter")
+            }
             let ed = MTLRenderPipelineDescriptor()
             ed.vertexFunction = lib.makeFunction(name: "directEcoVertex")
             ed.fragmentFunction = lib.makeFunction(name: "directEcoFragment")
@@ -584,7 +583,7 @@ final class Renderer {
         rp.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
         rp.colorAttachments[0].storeAction = .store
         guard let enc = cb.makeRenderCommandEncoder(descriptor: rp) else { return }
-        enc.setRenderPipelineState(directPipeline)
+        enc.setRenderPipelineState(directPipelines.select(subpixel: Float(style.subpixel), strength: style.subpixelStrength))
         enc.setFragmentSamplerState(sampler, index: 0)
         enc.setFragmentSamplerState(linearSampler, index: 1)
         enc.setFragmentBytes(&gpuPanels, length: MemoryLayout<RendererShaders.DirectPanel>.stride * gpuPanels.count, index: 1)

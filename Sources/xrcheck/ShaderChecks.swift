@@ -19,12 +19,13 @@ func shaderChecks() {
     }
     let names = ["panelVertex", "panelFragment", "warpVertex", "warpFragment", "directFragment", "directEcoVertex", "directEcoFragment"]
     check(names.allSatisfy { lib.makeFunction(name: $0) != nil }, "shaders compile and every entry point exists")
-    let pd = MTLRenderPipelineDescriptor()
-    pd.vertexFunction = lib.makeFunction(name: "warpVertex")
-    pd.fragmentFunction = lib.makeFunction(name: "directFragment")
-    pd.colorAttachments[0].pixelFormat = .rgba32Float
-    guard let pipe = try? device.makeRenderPipelineState(descriptor: pd) else { check(false, "direct pipeline builds"); return }
-
+    guard let direct = try? RendererShaders.DirectPipelines(library: lib, pixelFormat: .rgba32Float) else {
+        check(false, "direct pipeline builds"); return
+    }
+    check(direct.fullStrength != nil, "full-strength subpixel pipeline builds")
+    check(direct.select(subpixel: 0, strength: 1) === direct.standard &&
+          direct.select(subpixel: 1, strength: Float(1).nextDown) === direct.standard,
+          "disabled and blended subpixel settings keep the standard pipeline")
 
     let sd = MTLSamplerDescriptor(); sd.minFilter = .linear; sd.magFilter = .linear; sd.mipFilter = .linear
     sd.maxAnisotropy = 16; sd.sAddressMode = .clampToEdge; sd.tAddressMode = .clampToEdge
@@ -94,7 +95,7 @@ func shaderChecks() {
         let rp = MTLRenderPassDescriptor()
         rp.colorAttachments[0].texture = out; rp.colorAttachments[0].loadAction = .clear; rp.colorAttachments[0].storeAction = .store
         let cb = queue.makeCommandBuffer()!, enc = cb.makeRenderCommandEncoder(descriptor: rp)!
-        enc.setRenderPipelineState(pipeline ?? pipe)
+        enc.setRenderPipelineState(pipeline ?? direct.select(subpixel: u.subpixel, strength: u.subpixelStrength))
         enc.setFragmentSamplerState(smp, index: 0); enc.setFragmentSamplerState(lin, index: 1)
         enc.setFragmentBytes(&u, length: MemoryLayout<RendererShaders.DirectUniforms>.stride, index: 0)
         enc.setFragmentBytes(&gpuPanels, length: MemoryLayout<RendererShaders.DirectPanel>.stride * gpuPanels.count, index: 1)
@@ -226,6 +227,19 @@ func shaderChecks() {
             } } } } } } }
     }
     check(badPixels == 0, "\(combos) setting combinations (sharpen, subpixel mode/strength, dither, motion, warmth, quality, lens, HiDPI/magnified): every pixel finite and in range\(firstBad.isEmpty ? "" : " — first bad: " + firstBad)")
+
+    print("renderer shader: full-strength subpixel sampling")
+    for mode: Float in [1, 2, 3, 4] {
+        let scene = Scene(layout: layout, yaw: 0.1, pitch: 0.05)
+        func draw(_ pipeline: MTLRenderPipelineState) -> [SIMD4<Float>] {
+            render(scene, screens: bigScreens, configure: {
+                $0.subpixel = mode; $0.subpixelStrength = 1; $0.dither = 0
+            }, pipeline: pipeline)
+        }
+        let selected = direct.select(subpixel: mode, strength: 1)
+        let same = zip(draw(selected), draw(direct.standard)).allSatisfy { simd_length($0 - $1) < 1e-5 }
+        check(selected === direct.fullStrength && same, "mode \(Int(mode)): three samples match the five-sample filter")
+    }
 
     print("renderer shader: effects do what they claim")
     let still = render(Scene(layout: layout, yaw: 0.1, pitch: 0.05), screens: bigScreens) { $0.dither = 0; $0.subpixel = 2; $0.subpixelStrength = 1 }
