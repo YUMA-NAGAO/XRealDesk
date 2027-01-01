@@ -71,6 +71,22 @@ final class Compositor: NSObject, CAMetalDisplayLinkDelegate, @unchecked Sendabl
         case trace(Double)
     }
 
+    /// The same few screen indices are collected every frame. Keep them in one word
+    /// (Settings.maxScreens is 8), with a fallback for arbitrary panel indices.
+    struct NearView: Equatable, Sendable {
+        private var bits: UInt = 0
+        private var overflow: Set<Int> = []
+
+        mutating func insert(_ index: Int) {
+            if (0..<UInt.bitWidth).contains(index) { bits |= 1 << index }
+            else { overflow.insert(index) }
+        }
+
+        func contains(_ index: Int) -> Bool {
+            (0..<UInt.bitWidth).contains(index) ? bits & (1 << index) != 0 : overflow.contains(index)
+        }
+    }
+
     struct Output {
         var gaze: Int?
         /// Head yaw/pitch relative to the layout (radians).
@@ -86,7 +102,7 @@ final class Compositor: NSObject, CAMetalDisplayLinkDelegate, @unchecked Sendabl
         var needsResync = false
         var sideBySide = false
         /// Screens within reach of the view (field of view plus a margin): captured at full rate.
-        var nearView: Set<Int> = []
+        var nearView = NearView()
         /// Where straight ahead meets a screen (index, UV with v top → bottom), for calibration.
         var gazeIndex: Int?
         var gazeUV = SIMD2<Float>(0.5, 0.5)
@@ -122,7 +138,7 @@ final class Compositor: NSObject, CAMetalDisplayLinkDelegate, @unchecked Sendabl
     private var cursorPixels: CFData?               // main thread only
     private var renderLink: CAMetalDisplayLink?
     private var prevGaze: Int?
-    private var prevNearView: Set<Int> = []
+    private var prevNearView = NearView()
 
     private let configLock = OSAllocatedUnfairLock(uncheckedState: Config())
     private let commandLock = OSAllocatedUnfairLock<[Command]>(uncheckedState: [])
@@ -1040,7 +1056,7 @@ final class Compositor: NSObject, CAMetalDisplayLinkDelegate, @unchecked Sendabl
         // Which screens you could see within the next ~100 ms (FOV + 20° of head turn).
         let fovHalf = SIMD2<Float>(SpatialMath.radians(cal.fovDegrees.x / 2), SpatialMath.radians(cal.fovDegrees.y / 2))
         let margin = SpatialMath.radians(20)
-        var near = Set<Int>()
+        var near = NearView()
         for p in layout.panels {
             var dy = p.yaw - vy
             while dy > .pi { dy -= 2 * .pi }
