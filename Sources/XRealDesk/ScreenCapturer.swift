@@ -54,7 +54,13 @@ final class DisplayCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     private let queue: DispatchQueue
     /// Direct IOSurfaceID → MTLTexture cache (capture queue only). Eliminates CVMetalTextureCache
     /// churn and double sRGB/gamma view allocation on every frame.
-    private var texCache: [IOSurfaceID: MTLTexture] = [:]
+    private struct TextureEntry {
+        let id: IOSurfaceID
+        let texture: MTLTexture
+        var lastWindow: UInt64
+    }
+    private var texCache: [TextureEntry] = []
+    private var sampleSource: ObjectIdentifier?
     private var cachedSize = (0, 0)
     private let frameLock = OSAllocatedUnfairLock<Frame?>(initialState: nil)
     private let statusLock = OSAllocatedUnfairLock<Status>(initialState: .starting)
@@ -79,6 +85,8 @@ final class DisplayCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
 
     private struct Control {
         var stream: SCStream?
+        // Set before startCapture() so the first callback can publish before stream is installed.
+        var expectedSource: ObjectIdentifier?
         var wantRunning = false
         var generation = 0
         var restartCount = 0
@@ -298,13 +306,13 @@ final class DisplayCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             guard c.wantRunning else { return (nil, nil) }
             let old = c.stream
             c.stream = nil
+            switchSampleSource(to: nil, control: &c)
             c.generation += 1
             c.startedAt = CACurrentMediaTime()
             c.framesSinceStart = 0
             return (old, c.generation)
         }
         guard let gen else { return }
-        queue.async { [weak self] in self?.texCache.removeAll() }
         Task {
             try? await oldStream?.stopCapture()
             await self.startStream(generation: gen, attempt: 0)
@@ -315,11 +323,11 @@ final class DisplayCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         let s = control.withLock { c -> SCStream? in
             c.wantRunning = false
             c.generation += 1
+            switchSampleSource(to: nil, control: &c)
             defer { c.stream = nil }
             return c.stream
         }
         frameLock.withLock { $0 = nil }
-        queue.async { [weak self] in self?.texCache.removeAll() }
         statusLock.withLock { $0 = .stopped }
         Task { try? await s?.stopCapture() }
     }
@@ -344,14 +352,17 @@ final class DisplayCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             let (initialFPS, initialCursor, initialExcluded) = control.withLock {
                 ($0.targetFPS, $0.showsCursor, $0.excludedWindows)
             }
-            queue.async { [weak self] in self?.texCache.removeAll() }
-
             let cfg = makeConfig(width: w, height: h, fps: initialFPS, showsCursor: initialCursor)
             let (filter, applied) = Self.makeFilter(display, content, initialExcluded)
             let s = SCStream(filter: filter, configuration: cfg, delegate: self)
             try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
-            // Reset framesSinceStart BEFORE startCapture() so an immediate first frame is never overwritten.
-            control.withLock { if $0.generation == gen { $0.framesSinceStart = 0 } }
+            // Accept the first frame even if it arrives before startCapture() returns.
+            guard control.withLock({ c in
+                guard c.wantRunning, c.generation == gen else { return false }
+                c.framesSinceStart = 0
+                switchSampleSource(to: s, control: &c)
+                return true
+            }) else { return }
             try await s.startCapture()
 
             let installed = control.withLock { c -> Bool in
@@ -373,6 +384,9 @@ final class DisplayCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             statusLock.withLock { $0 = .running }
             Log.info("Capturing screen \(index + 1) (display \(displayID)) at \(w)x\(h)\(ecoBuiltIn ? " eco-cap" : "") (target \(initialFPS) fps, queueDepth \(queueDepth), excluded \(applied.count) win)")
         } catch {
+            control.withLock { c in
+                if c.generation == gen { switchSampleSource(to: nil, control: &c) }
+            }
             let ns = error as NSError
             Log.error("Capture start failed for screen \(index + 1): \(ns.domain) \(ns.code) \(ns.localizedDescription)")
             if !CGPreflightScreenCaptureAccess() {
@@ -406,6 +420,7 @@ final class DisplayCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         let gen = control.withLock { c -> Int? in
             guard c.wantRunning, c.stream === stream else { return nil }
             c.stream = nil
+            switchSampleSource(to: nil, control: &c)
             return c.generation
         }
         guard let gen else { return }
@@ -415,23 +430,48 @@ final class DisplayCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
 
     // MARK: SCStreamOutput
 
+    /// Reject in-flight callbacks immediately under the control lock. Serialize
+    /// cache resets with queued samples so late callbacks cannot repopulate it.
+    private func switchSampleSource(to stream: SCStream?, control: inout Control) {
+        let id = stream.map(ObjectIdentifier.init)
+        control.expectedSource = id
+        queue.async { [weak self] in
+            self?.sampleSource = id
+            self?.texCache.removeAll()
+        }
+    }
+
+    @inline(__always)
     private func cachedTexture(for surface: IOSurfaceRef, width: Int, height: Int) -> MTLTexture? {
         let id = IOSurfaceGetID(surface)
-        if cachedSize != (width, height) || texCache.count >= 10 {
+        let windowLength: UInt64 = 32
+        let window = seq / windowLength
+        if cachedSize != (width, height) {
             texCache.removeAll(keepingCapacity: true)
             cachedSize = (width, height)
+        } else if seq.isMultiple(of: windowLength) {
+            // A same-size pool replacement leaves old IOSurfaces pinned by Metal.
+            // Drop views unused for a full window. In-flight frames own their textures.
+            texCache.removeAll { window &- $0.lastWindow > 1 }
         }
-        if let existing = texCache[id] { return existing }
+        if let index = texCache.firstIndex(where: { $0.id == id }) {
+            if texCache[index].lastWindow != window { texCache[index].lastWindow = window }
+            return texCache[index].texture
+        }
         let td = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: width, height: height, mipmapped: false)
         td.usage = [.shaderRead]
         td.storageMode = .shared
         guard let tex = device.makeTexture(descriptor: td, iosurface: surface, plane: 0) else { return nil }
-        texCache[id] = tex
+        if texCache.count >= 10,
+           let oldest = texCache.indices.min(by: { texCache[$0].lastWindow < texCache[$1].lastWindow }) {
+            texCache.remove(at: oldest)
+        }
+        texCache.append(TextureEntry(id: id, texture: tex, lastWindow: window))
         return tex
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
-        guard type == .screen, sampleBuffer.isValid else { return }
+        guard type == .screen, sampleSource == ObjectIdentifier(stream), sampleBuffer.isValid else { return }
         var displayTime: Double?
         if let arr = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false),
            CFArrayGetCount(arr) > 0, let rawPtr = CFArrayGetValueAtIndex(arr, 0) {
@@ -450,7 +490,7 @@ final class DisplayCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         let gap = lastArrival > 0 ? arrival - lastArrival : 0
         lastArrival = arrival
         TypingLatency.frameArrived(arrival)
-        statsLock.withLock { s in
+        statsLock.withLock { [displayTime] s in
             s.frames += 1
             if let displayTime, arrival - displayTime < 1 {
                 s.latencySum += arrival - displayTime; s.latencyMax = max(s.latencyMax, arrival - displayTime)
@@ -458,18 +498,14 @@ final class DisplayCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             if gap < 0.5 { s.gapMax = max(s.gapMax, gap) }
         }
         seq &+= 1
-        // Guard publish behind `wantRunning` so a late sample after stop() cannot retain an IOSurface.
-        let showsCursor = control.withLock { c -> Bool? in
-            guard c.wantRunning else { return nil }
+        // Publish atomically with the running check. The synchronous closure passes
+        // the non-Sendable CVPixelBuffer only to Frame, which owns it until GPU completion.
+        let stillRunning = control.withLockUnchecked { c -> Bool in
+            guard c.wantRunning, c.expectedSource == ObjectIdentifier(stream) else { return false }
             c.lastFrameAt = arrival
             c.framesSinceStart &+= 1
-            return c.showsCursor
-        }
-        guard let showsCursor else { return }
-        let frame = Frame(gammaTexture: gammaTex, width: w, height: h, pixelBuffer: pb,
-                          seq: seq, arrival: arrival, skipPanelMips: ecoBuiltIn, showsCursor: showsCursor)
-        let stillRunning = control.withLock { c -> Bool in
-            guard c.wantRunning else { return false }
+            let frame = Frame(gammaTexture: gammaTex, width: w, height: h, pixelBuffer: pb,
+                              seq: seq, arrival: arrival, skipPanelMips: ecoBuiltIn, showsCursor: c.showsCursor)
             frameLock.withLock { $0 = frame }
             return true
         }
