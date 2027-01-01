@@ -1,8 +1,12 @@
 <p align="center"><img src="docs/readme-banner.png" width="100%" alt="XRealDesk · Your Mac screens, in your glasses."></p>
 
-## XRealDesk 1.2.4
+## XRealDesk 1.2.5
 
 This fork of [PlunderStruck/XRealDesk](https://github.com/PlunderStruck/XRealDesk) includes the Mac display in the workspace by default. It also includes the M1 Eco rendering changes and a fix for Mission Control and Launchpad.
+
+Version 1.2.5 makes fewer temporary memory allocations per frame when checking screen positions and preparing textures. **120Hz Eco** settings and image quality are unchanged.
+Eco can use a dedicated GPU shader when sharpening is guaranteed to run, with the standard shader as a fallback.
+When capture buffers change at the same resolution, the texture cache releases its references to unused surfaces from the old buffers.
 
 Version 1.2.4 speeds up **Subpixel text** at maximum **Strength**. The standard renderer samples three positions per pixel instead of five because the outer two have zero weight. Lower strengths, Eco rendering and default settings are unchanged.
 
@@ -18,7 +22,7 @@ Detection uses full-screen Dock window layers observed on macOS 15. It depends o
 
 ## Install from source
 
-Use Xcode with the macOS SDK. Run these commands from the root of this 1.2.4 source checkout.
+Use Xcode with the macOS SDK. Run these commands from the root of this 1.2.5 source checkout.
 
 ```sh
 bash scripts/make-signing-cert.sh  # once, on the Mac you build on
@@ -156,6 +160,7 @@ swift run xrcheck testdata/air2pro-calibration.json   # self-checks, plus advers
                                              # 200k corrupt USB reports, corrupt calibration blobs, NaN/absurd
                                              # sensor data, 5040 layouts, 1440 display arrangements
 swift run xrcheck live 20                    # stream live head tracking from connected glasses
+.build/release/xrcheck gpubench              # benchmark GPU rendering after swift build -c release
 .build/debug/XRealDesk --preview             # render into a window instead of the glasses
 ```
 
