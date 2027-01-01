@@ -17,7 +17,7 @@ func shaderChecks() {
     do { lib = try device.makeLibrary(source: RendererShaders.source, options: nil) } catch {
         check(false, "shaders compile: \(error)"); return
     }
-    let names = ["panelVertex", "panelFragment", "warpVertex", "warpFragment", "directFragment", "directEcoVertex", "directEcoFragment"]
+    let names = ["panelVertex", "panelFragment", "warpVertex", "warpFragment", "directFragment", "directEcoVertex", "directEcoFragment", "directEcoSharpFragment"]
     check(names.allSatisfy { lib.makeFunction(name: $0) != nil }, "shaders compile and every entry point exists")
     guard let direct = try? RendererShaders.DirectPipelines(library: lib, pixelFormat: .rgba32Float) else {
         check(false, "direct pipeline builds"); return
@@ -255,15 +255,17 @@ func shaderChecks() {
 
     print("renderer shader: 120Hz Eco vertex-grid + clip_distance culling")
     do {
-        let epd = MTLRenderPipelineDescriptor()
-        epd.vertexFunction = lib.makeFunction(name: "directEcoVertex")
-        epd.fragmentFunction = lib.makeFunction(name: "directEcoFragment")
-        epd.colorAttachments[0].pixelFormat = .rgba32Float
-        guard let ecoPipe = try? device.makeRenderPipelineState(descriptor: epd) else {
-            check(false, "directEco pipeline builds"); return
+        guard let eco = try? RendererShaders.EcoPipelines(library: lib, pixelFormat: .rgba32Float),
+              let sharpened = eco.sharpened else {
+            check(false, "directEco pipelines build"); return
         }
-        func renderEco(_ scene: Scene, screens: [MTLTexture], lens: Bool = false,
-                       configure: (inout RendererShaders.DirectUniforms) -> Void = { _ in }) -> [SIMD4<Float>] {
+        check(eco.select(subpixel: 0, sharpen: 0.2, motion: 0.95) === sharpened &&
+              eco.select(subpixel: 0, sharpen: 0.2, motion: Float(0.95).nextUp) === eco.standard &&
+              eco.select(subpixel: 0, sharpen: 0.001, motion: 0) === eco.standard &&
+              eco.select(subpixel: 1, sharpen: 0.2, motion: 0) === eco.standard,
+              "Eco selects fixed CAS only when active without subpixel rendering")
+        func renderEco(_ scene: Scene, screens: [MTLTexture], lens: Bool = false, pipeline: MTLRenderPipelineState? = nil,
+                       configure: (inout RendererShaders.DirectUniforms) -> Void = { _ in }) -> [SIMD4<Float>]? {
             let panels = Array(scene.layout.panels.prefix(8))
             let head = SpatialMath.orientation(yaw: scene.yaw, pitch: scene.pitch)
             let view = simd_float4x4(head.inverse) * SpatialMath.translation(-scene.eye) * simd_float4x4(scene.layout.tiltRotation)
@@ -281,7 +283,7 @@ func shaderChecks() {
             rp.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
             rp.colorAttachments[0].storeAction = .store
             let cb = queue.makeCommandBuffer()!, enc = cb.makeRenderCommandEncoder(descriptor: rp)!
-            enc.setRenderPipelineState(ecoPipe)
+            enc.setRenderPipelineState(pipeline ?? eco.standard)
             enc.setVertexSamplerState(lin, index: 1)
             enc.setVertexBytes(&u, length: MemoryLayout<RendererShaders.DirectUniforms>.stride, index: 0)
             enc.setFragmentBytes(&u, length: MemoryLayout<RendererShaders.DirectUniforms>.stride, index: 0)
@@ -298,21 +300,41 @@ func shaderChecks() {
                 enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 2 * (cols + 1), instanceCount: rows)
             }
             enc.endEncoding(); cb.commit(); cb.waitUntilCompleted()
+            guard cb.status == .completed, cb.error == nil else {
+                check(false, "Eco render failed (status \(cb.status.rawValue), error \(String(describing: cb.error)))")
+                return nil
+            }
             var px = [SIMD4<Float>](repeating: .zero, count: outW * outH)
             out.getBytes(&px, bytesPerRow: outW * 16, from: MTLRegionMake2D(0, 0, outW, outH), mipmapLevel: 0)
             return px
         }
         let ecoLayout = ScreenLayout(count: 3, rows: 1, widthDegrees: 33, aspect: 16.0 / 9, gapDegrees: 1.5, curve: 0.55)
+        for motion: Float in [0, 0.5, 0.95] {
+            let scene = Scene(layout: ecoLayout, yaw: 0.1, pitch: 0.05)
+            func draw(_ pipeline: MTLRenderPipelineState, sharpen: Float = 0.2) -> [SIMD4<Float>]? {
+                renderEco(scene, screens: bigScreens, lens: true, pipeline: pipeline) {
+                    $0.motion = motion; $0.dither = 1; $0.sharpen = sharpen
+                }
+            }
+            guard let fixed = draw(sharpened), let standard = draw(eco.standard) else { return }
+            check(fixed == standard, "Eco fixed CAS matches standard at motion \(motion)")
+            if motion == 0 {
+                guard let off = draw(eco.standard, sharpen: 0) else { return }
+                check(zip(fixed, off).contains { simd_length($0 - $1) > 0.01 },
+                      "Eco fixed CAS changes image detail compared with sharpening off")
+            }
+        }
         var ecoGeomOK = true
         for p in ecoLayout.panels {
-            let px = renderEco(Scene(layout: ecoLayout, yaw: p.yaw, pitch: p.pitch + SpatialMath.radians(4)), screens: bigScreens, lens: true)
+            let scene = Scene(layout: ecoLayout, yaw: p.yaw, pitch: p.pitch + SpatialMath.radians(4))
+            guard let px = renderEco(scene, screens: bigScreens, lens: true) else { return }
             if screenAt(px, x: cx, y: cy) != p.index { ecoGeomOK = false }
             if px.contains(where: { !($0.x.isFinite && $0.y.isFinite && $0.z.isFinite) || $0.x < 0 || $0.x > 1.001 }) { ecoGeomOK = false }
         }
         check(ecoGeomOK, "directEcoVertex+Fragment hits every screen accurately with lens on, all pixels finite")
-        let ecoAway = renderEco(Scene(layout: ecoLayout, yaw: .pi), screens: bigScreens, lens: true)
+        guard let ecoAway = renderEco(Scene(layout: ecoLayout, yaw: .pi), screens: bigScreens, lens: true) else { return }
         check(ecoAway.allSatisfy { $0.x == 0 && $0.y == 0 && $0.z == 0 }, "directEco looking straight away (180°): zero background leaks")
-        let ecoUp = renderEco(Scene(layout: ecoLayout, pitch: SpatialMath.radians(85)), screens: bigScreens, lens: true)
+        guard let ecoUp = renderEco(Scene(layout: ecoLayout, pitch: SpatialMath.radians(85)), screens: bigScreens, lens: true) else { return }
         check(ecoUp.allSatisfy { $0.x == 0 && $0.y == 0 && $0.z == 0 }, "directEco looking straight up (85°): zero background leaks")
     }
 }

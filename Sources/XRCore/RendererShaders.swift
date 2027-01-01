@@ -30,6 +30,29 @@ public enum RendererShaders {
         }
     }
 
+    /// Both paths use the same filter. When CAS is known to be active, Metal can schedule its
+    /// four samples together with the first four instead of waiting for a per-pixel branch.
+    public struct EcoPipelines {
+        public let standard: MTLRenderPipelineState
+        public let sharpened: MTLRenderPipelineState?
+
+        public init(library: MTLLibrary, pixelFormat: MTLPixelFormat) throws {
+            let descriptor = MTLRenderPipelineDescriptor()
+            descriptor.vertexFunction = library.makeFunction(name: "directEcoVertex")
+            descriptor.colorAttachments[0].pixelFormat = pixelFormat
+            descriptor.fragmentFunction = library.makeFunction(name: "directEcoFragment")
+            standard = try library.device.makeRenderPipelineState(descriptor: descriptor)
+            descriptor.fragmentFunction = library.makeFunction(name: "directEcoSharpFragment")
+            sharpened = try? library.device.makeRenderPipelineState(descriptor: descriptor)
+        }
+
+        public func select(subpixel: Int, sharpen: Float, motion: Float) -> MTLRenderPipelineState {
+            // Keep a margin from the shader's half(1 - motion) > 0.02 threshold.
+            if subpixel == 0, sharpen > 0.001, motion <= 0.95, let sharpened { return sharpened }
+            return standard
+        }
+    }
+
     public struct DirectPanel {
         public var arcCenter: Float, height: Float, width: Float, panelHeight: Float
         public var highlight: Float, dim: Float, hasTexture: Float, hasCursor: Float
@@ -650,8 +673,8 @@ public enum RendererShaders {
 
     inline half3 ecoTap(texture2d<half> t, float2 uv) { return t.sample(ecoLin, uv, level(0)).rgb; }
 
-    inline half3 ecoShade(EcoIn in, constant DUniforms& u, constant DPanel& p,
-                          texture2d<half> tex, texture2d<half> cursor) {
+    inline half4 ecoShade(EcoIn in, constant DUniforms& u, constant DPanel& p,
+                          texture2d<half> tex, texture2d<half> cursor, bool alwaysSharpen) {
         float2 uv = in.uv, dx = dfdx(uv), dy = dfdy(uv);
         half still = half(1.0 - u.motion);
         half3 c = half3(0.35h, 0.37h, 0.40h);
@@ -667,7 +690,7 @@ public enum RendererShaders {
                 c.r += (sp & 1) ? -d.r : d.r;
                 c.b += (sp & 1) ? d.b : -d.b;
             }
-            if (u.sharpen > 0.001 && still > 0.02h) {
+            if (alwaysSharpen || (u.sharpen > 0.001 && still > 0.02h)) {
                 half3 n = ecoTap(tex, uv - dy), s = ecoTap(tex, uv + dy);
                 half3 e = ecoTap(tex, uv + dx), w = ecoTap(tex, uv - dx);
                 const half3 L = half3(0.299h, 0.587h, 0.114h);
@@ -700,15 +723,22 @@ public enum RendererShaders {
             float2 r = in.position.xy + u.frame * 5.588238;
             e += half((fract(52.9829189 * fract(dot(r, float2(0.06711056, 0.00583715)))) - 0.5) / 255.0);
         }
-        return saturate(e);
+        e = saturate(e);
+        return half4(select(pow((e + 0.055h) / 1.055h, 2.4h), e / 12.92h, e <= 0.04045h), 1.0h);
     }
 
     fragment half4 directEcoFragment(EcoIn in [[stage_in]], constant DUniforms& u [[buffer(0)]],
                                      constant DPanel& p [[buffer(1)]],
                                      texture2d<half> cursor [[texture(1)]],
                                      texture2d<half> tex [[texture(2)]]) {
-        half3 e = ecoShade(in, u, p, tex, cursor);
-        return half4(select(pow((e + 0.055h) / 1.055h, 2.4h), e / 12.92h, e <= 0.04045h), 1.0h);
+        return ecoShade(in, u, p, tex, cursor, false);
+    }
+
+    fragment half4 directEcoSharpFragment(EcoIn in [[stage_in]], constant DUniforms& u [[buffer(0)]],
+                                          constant DPanel& p [[buffer(1)]],
+                                          texture2d<half> cursor [[texture(1)]],
+                                          texture2d<half> tex [[texture(2)]]) {
+        return ecoShade(in, u, p, tex, cursor, true);
     }
     """
 }
