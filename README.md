@@ -19,12 +19,17 @@ Detection uses full-screen Dock window layers observed on macOS 15. It depends o
 Use Xcode with the macOS SDK. Run these commands from the repository root.
 
 ```sh
+bash scripts/make-signing-cert.sh  # once, on the Mac you build on
 swift build -c release
 .build/release/xrcheck
-bash scripts/build-app.sh
+bash scripts/build-app.sh --install
 ```
 
-Quit XRealDesk, drag `build/XRealDesk.app` to Applications and open it. macOS may ask you to grant Screen Recording again after a local rebuild.
+For updates, run `bash scripts/build-app.sh --install` from the trusted, updated source on the same Mac. This verifies the signature before replacing XRealDesk, then opens the app. A kit built on that Mac with `--zip` uses the same check.
+
+The optional one-time setup creates a non-exportable code-signing key in your login keychain. Switching from an ad-hoc build to this identity may require one new Screen Recording and Accessibility approval. Keep the key and bundle identifier unchanged across updates. If a build would change a certificate-signed installation’s identity, the installer stops. It does not sign downloaded binaries or change system trust. macOS can still request confirmation under its own privacy policies.
+
+Use kits only for your own local builds. An initial install without a local identity can verify bundle integrity but cannot authenticate the publisher. These local kits are not Developer ID releases. If macOS blocks a downloaded kit, build from trusted source locally. The installer preserves Gatekeeper protections and moves replaced versions to the Trash for recovery.
 
 > [!TIP]
 > Plug in your glasses. If macOS asks whether to mirror or extend your screen, choose **Mirror**. XRealDesk switches to extended mode automatically and sets up your virtual screens.

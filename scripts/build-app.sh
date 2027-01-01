@@ -4,6 +4,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 ROOT=$(pwd)
+source "$ROOT/scripts/kit/signing.sh"
 APP="$ROOT/build/XRealDesk.app"
 VERSION=1.2.3
 
@@ -21,7 +22,7 @@ BIN=$(swift build -c release --product XRealDesk --show-bin-path)/XRealDesk
 # Stage and sign outside iCloud Desktop/Documents so fileproviderd does not inject com.apple.FinderInfo
 # xattrs that break strict codesign verification.
 STAGE_ROOT=$(mktemp -d /tmp/xrealdesk-stage.XXXXXX)
-trap 'rm -rf "$STAGE_ROOT"' EXIT
+trap 'xr_trash "$STAGE_ROOT"' EXIT
 STAGED_APP="$STAGE_ROOT/XRealDesk.app"
 
 mkdir -p "$STAGED_APP/Contents/MacOS" "$STAGED_APP/Contents/Resources"
@@ -49,23 +50,13 @@ cat > "$STAGED_APP/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
-xattr -cr "$STAGED_APP" 2>/dev/null || true
-
-IDENTITY="XRealDesk Local Signing"
-if security find-identity -p codesigning 2>/dev/null | grep -q "$IDENTITY"; then
-  codesign --force --deep --options runtime --sign "$IDENTITY" "$STAGED_APP" 2>&1 | grep -v "replacing existing signature" || true
-  echo "Signed with '$IDENTITY'"
-else
-  codesign --force --deep --sign - "$STAGED_APP"
-  echo "Ad-hoc signed (run scripts/make-signing-cert.sh once so permissions survive rebuilds)"
-fi
-
-codesign --verify --deep --strict "$STAGED_APP"
+xr_sign_build "$STAGED_APP"
 echo "Verified signature on staged bundle"
 
 mkdir -p "$ROOT/build"
-rm -rf "$APP"
+xr_trash "$APP"
 ditto --norsrc "$STAGED_APP" "$APP"
+xr_verify "$APP"
 
 prepare_kit() {
   local dest="$1"
@@ -76,24 +67,22 @@ prepare_kit() {
       cp "$f" "$dest/"
     done
     chmod +x "$dest"/*.command 2>/dev/null || true
-    xattr -cr "$dest" 2>/dev/null || true
   fi
 }
 
 for arg in "$@"; do
   case "$arg" in
     --install)
-      pkill -f 'MacOS/XRealDesk$' 2>/dev/null && sleep 1 || true   # the app only: the display host keeps the screens
-      rm -rf /Applications/XRealDesk.app
-      ditto --norsrc "$STAGED_APP" /Applications/XRealDesk.app
+      xr_install "$STAGED_APP"
       echo "Installed to /Applications/XRealDesk.app"
+      open "$xr_target"
       ;;
     --dmg)
       DMG="$ROOT/build/XRealDesk-${VERSION}-macOS-arm64.dmg"
       DMG_STAGE="$STAGE_ROOT/dmg"
       prepare_kit "$DMG_STAGE"
       ln -s /Applications "$DMG_STAGE/Applications"
-      rm -f "$DMG"
+      xr_trash "$DMG"
       hdiutil create -volname "XRealDesk ${VERSION} (M1 Air)" -srcfolder "$DMG_STAGE" -ov -format UDZO "$DMG" >/dev/null
       echo "Packaged $DMG"
       ;;
@@ -101,7 +90,7 @@ for arg in "$@"; do
       ZIP="$ROOT/build/XRealDesk-${VERSION}-M1-Air-Kit.zip"
       ZIP_STAGE="$STAGE_ROOT/XRealDesk-${VERSION}-M1-Air-Kit"
       prepare_kit "$ZIP_STAGE"
-      rm -f "$ZIP"
+      xr_trash "$ZIP"
       ditto -c -k --norsrc --keepParent "$ZIP_STAGE" "$ZIP"
       echo "Packaged $ZIP"
       ;;

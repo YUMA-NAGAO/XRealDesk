@@ -25,47 +25,18 @@ if pgrep -i -f 'Nebula\.app' >/dev/null 2>&1; then
   echo ""
 fi
 
-# 既存の XRealDesk を安全に終了（仮想ディスプレイのウィンドウ保護）
-if pgrep -f 'MacOS/XRealDesk$' >/dev/null 2>&1; then
-  echo "起動中の XRealDesk を終了しています..."
-  osascript -e 'tell application id "com.xrealdesk.app" to quit' 2>/dev/null || true
-  sleep 1
-  pkill -f 'MacOS/XRealDesk$' 2>/dev/null || true
-  sleep 1
+# このMacで作成した署名と既存アプリを確認してから置き換える。
+source "$SCRIPT_DIR/signing.sh"
+xr_find_identity
+if [[ -z "$xr_identity" ]]; then
+  echo "このMacにはキットの署名を照合するための専用鍵がありません。"
+  echo "配布元は確認できません。自分でこのMac上で作成したキットだけを使用してください。"
+  read -r -p "このMacで自分で作成したキットですか？ [y/N] " own_build
+  [[ "$own_build" == y || "$own_build" == Y ]] || exit 1
 fi
-
-echo "1/4  /Applications/XRealDesk.app へインストール中..."
-rm -rf "$DEST_APP"
-ditto --norsrc "$SRC_APP" "$DEST_APP"
-
-echo "2/4  隔離属性 (quarantine) を解除中..."
-xattr -cr "$DEST_APP" 2>/dev/null || true
-
-# ローカル署名証明書があればそれで再署名（権限をアップデート後も維持）
-IDENTITY="XRealDesk Local Signing"
-if security find-identity -p codesigning 2>/dev/null | grep -q "$IDENTITY"; then
-  codesign --force --deep --options runtime --sign "$IDENTITY" "$DEST_APP" >/dev/null 2>&1 || true
-  echo "     ローカル証明書 '$IDENTITY' で署名しました。"
-fi
-
-echo "3/4  署名を検証中..."
-codesign --verify --deep --strict "$DEST_APP"
-echo "     OK: 署名検証パス"
-echo ""
-
-echo "4/4  環境診断結果:"
-echo "------------------------------------------------------------"
-"$DEST_APP/Contents/MacOS/XRealDesk" --diagnose || true
-echo "------------------------------------------------------------"
-echo ""
-echo "✅ インストール完了！ XRealDesk 1.2.3 を起動します..."
-echo "   ・初回は「画面収録」の許可を求められます。"
-echo "   ・アップデート後に画面切替フォーカスが効かない場合は、"
-echo "     システム設定 → プライバシーとセキュリティ → アクセシビリティ で"
-echo "     旧 XRealDesk を「−」で削除して「＋」で再追加してください。"
-echo "   ・MacBook Air M1 16GB では自動で「120Hz Eco」プロファイルが選ばれます。"
-echo "   ・メニューバーのメガネアイコンから操作できます（ショートカット: ⌃⌥X / ⌃⌥1〜3）。"
-echo ""
-
+echo "署名を確認して /Applications にインストールしています..."
+xr_install "$SRC_APP"
+echo "インストールが完了しました。XRealDesk を起動します。"
+echo "初回または署名の切り替え時は、画面収録と必要に応じてアクセシビリティを許可してください。"
 open "$DEST_APP"
 read -r -p "Enterキーでこのウィンドウを閉じます..."
