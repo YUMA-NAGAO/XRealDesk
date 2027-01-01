@@ -6,7 +6,7 @@ cd "$(dirname "$0")/.."
 ROOT=$(pwd)
 source "$ROOT/scripts/kit/signing.sh"
 APP="$ROOT/build/XRealDesk.app"
-VERSION=1.2.3
+VERSION=1.2.4
 
 # macOS 27 (Golden Gate) / Swift 6.4 fix: SwiftUI @State macros require full Xcode when installed.
 # If xcode-select points to Command Line Tools, prefer /Applications/Xcode.app for this build only.
