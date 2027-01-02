@@ -1,8 +1,10 @@
 <p align="center"><img src="docs/readme-banner.png" width="100%" alt="XRealDesk · Your Mac screens, in your glasses."></p>
 
-## XRealDesk 1.2.5
+## XRealDesk 1.2.6 (local preview)
 
 This fork of [PlunderStruck/XRealDesk](https://github.com/PlunderStruck/XRealDesk) includes the Mac display in the workspace by default. It also includes the M1 Eco rendering changes and a fix for Mission Control and Launchpad.
+
+Version 1.2.6 adds an optional Mission Control layout that preserves the position of every screen. If ScreenCaptureKit temporarily loses a display and the initial retries run out, XRealDesk also checks for its return at intervals of at least eight seconds while capture is requested.
 
 Version 1.2.5 makes fewer temporary memory allocations per frame when checking screen positions and preparing textures. **120Hz Eco** settings and image quality are unchanged.
 With Adaptive Idle-Save, 120Hz Eco can reuse the last frame while your head is still and the view has shifted by at most 0.008°, but always redraws when screen content changes.
@@ -16,7 +18,9 @@ Version 1.2.4 speeds up **Subpixel text** at maximum **Strength**. The standard 
 ### Mission Control and Launchpad
 
 - Leave the Dock where you like it. XRealDesk places its glasses output on the opposite side of the desktop without changing macOS preferences.
-- Open Mission Control with **Control + ↑** or your usual gesture. The glasses temporarily center the selected display, including the Spaces bar. Move the pointer to another display to see its windows.
+- Open Mission Control with **Control + ↑** or your usual gesture. By default, the glasses center one display, including the Spaces bar. Move the pointer to another display to change which one you see.
+- To keep your usual arrangement, enable **Settings → Screens → Layout → Keep screen layout in Mission Control**. Each display shows its own overview. Turn your head to look around and move the pointer to select a window. The screens keep their usual size, so some can be outside your current field of view. **Control + Option + 1**, **2** or **3** brings a specific screen forward.
+- While this option is active, turning your head leaves the pointer alone. Smart and Follow stop automatically shifting the workspace until you close the overview. A single screen, Locked mode, missing head tracking or incomplete Mission Control coverage uses the centered view.
 - On macOS versions with Launchpad, open it as usual. The glasses center the display containing the app grid. Close either overview to return to the normal layout.
 
 Mission Control uses an independent render timer at up to 60 Hz while the overview is visible. Closing the overview reconnects the renderer to the glasses’ refresh rate.
@@ -153,7 +157,9 @@ A second build with a different build number and the same local signing key reta
 
 Run `bash scripts/check-overview.sh` from a logged-in macOS session. It opens a small temporary Metal window with synthetic content. It checks transitions between normal rendering, Mission Control and Launchpad, including missing drawables and shutdown during a pending frame. It leaves the installed app and screen recording permissions untouched.
 
-For a hardware check, open Mission Control with windows on both captured screens. Keep it open for at least ten seconds, move the pointer to the other screen and close the overview. Verify that the selection follows the pointer and the normal layout returns immediately. Repeat with Launchpad.
+For a hardware check, put a distinct window on each display. Open Mission Control for at least ten seconds. With the layout option enabled, check that turning your head reveals each display's own windows and moving the pointer alone leaves the view in place. Select a window, then reopen and dismiss the overview. Repeat with two and three displays. With the option disabled, verify that the centered view follows the pointer. Check that Launchpad stays centered in both modes.
+
+Run `bash scripts/check-capture-recovery.sh` to simulate a display disappearing and returning, including sleep, permission loss, concurrent checks and shutdown during recovery.
 
 ## Development commands
 
