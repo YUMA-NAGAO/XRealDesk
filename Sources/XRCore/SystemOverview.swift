@@ -55,15 +55,32 @@ public enum SystemOverview: Equatable, Sendable {
     public static func presentation(surfaces: [Int: Self], populated: Set<Int>, pointer: Int?,
                                     preferred: Int?, current: Presentation?, panels: Set<Int>,
                                     keepLayout: Bool, headLocked: Bool, tracking: Bool,
+                                    now: TimeInterval, fallbackSince: inout TimeInterval?,
                                     dragging: Bool, move: (Int) -> Bool) -> Presentation? {
+        let launchpad = surfaces.values.contains(.launchpad)
+        if surfaces.isEmpty || launchpad || current?.kind != .missionControl { fallbackSince = nil }
         guard !surfaces.isEmpty else { return nil }
-        if keepLayout, !headLocked, tracking, panels.count > 1, !surfaces.values.contains(.launchpad) {
-            if surfaces.count == panels.count, panels.allSatisfy({ surfaces[$0] == .missionControl }) {
-                return .workspace
+        let canKeepLayout = keepLayout && !headLocked && tracking && panels.count > 1 && !launchpad
+        if canKeepLayout, surfaces.count == panels.count, panels.allSatisfy({ surfaces[$0] == .missionControl }) {
+            fallbackSince = nil
+            return .workspace
+        }
+        if !launchpad, current == .workspace || fallbackSince != nil {
+            // Dock removes the surfaces one by one after a click. Keep the same
+            // layout and Metal layer through the animation, even across several polls.
+            let since = fallbackSince ?? now
+            fallbackSince = since
+            if canKeepLayout, now - since < 0.55 { return .workspace }
+            // A disappearing display must never drag the cursor to another one.
+            // Fit a surviving surface only when it is actually under the pointer.
+            if let pointer, surfaces[pointer] == .missionControl {
+                return .centered(Target(.missionControl, index: pointer))
             }
-            // Dock surfaces can arrive or disappear one at a time. Give them one
-            // observation before a partial set can trigger a centered-view warp.
-            if current == .workspace || current?.kind != .missionControl { return .waiting(.missionControl) }
+            return canKeepLayout ? .workspace : .waiting(.missionControl)
+        }
+        if canKeepLayout, current?.kind != .missionControl {
+            // On entry allow one observation for the remaining surfaces to appear.
+            return .waiting(.missionControl)
         }
         // Losing tracking or turning off the option mid-overview is not a fresh
         // entry. Keep the pointer on its own screen even if that Space is empty.

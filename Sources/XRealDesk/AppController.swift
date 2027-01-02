@@ -128,6 +128,7 @@ final class AppController: ObservableObject {
     private let cursor = CursorController()
     private let overviewMonitor = OverviewMonitor()
     private var overview: SystemOverview.Presentation?
+    private var workspaceFallbackSince: CFTimeInterval?
     private var restoreAfterOverview = false
     private let windows = WindowKeeper()
     private var tickCount = 0
@@ -1815,6 +1816,7 @@ final class AppController: ObservableObject {
 
     private func resetOverview() {
         overviewMonitor.reset()
+        workspaceFallbackSince = nil
         if overview != nil {
             overview = nil
             pushConfig()
@@ -1839,6 +1841,7 @@ final class AppController: ObservableObject {
             preferred: centerPanelIndex(), current: overview, panels: Set(layout.panels.map(\.index)),
             keepLayout: settings.keepMissionControlLayout && displaySlots.count == layout.panels.count,
             headLocked: settings.trackingMode == .headLocked, tracking: compositor.output.tracking,
+            now: now, fallbackSince: &workspaceFallbackSince,
             dragging: NSEvent.pressedMouseButtons != 0 || PointerActivity.buttonsDown
         ) { index in
             guard let slot = displaySlots.first(where: { $0.index == index }) else { return false }

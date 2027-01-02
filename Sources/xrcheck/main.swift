@@ -635,12 +635,14 @@ func unitChecks() {
 
         print("Mission Control workspace")
         var moves: [Int] = []
+        var fallbackSince: TimeInterval?
         func show(_ surfaces: [Int: UI], panels: Set<Int> = [0, 1], pointer: Int? = 1,
                   current: UI.Presentation? = nil, enabled: Bool = true, locked: Bool = false,
-                  tracking: Bool = true, dragging: Bool = false) -> UI.Presentation? {
+                  tracking: Bool = true, dragging: Bool = false, now: TimeInterval = 0) -> UI.Presentation? {
             UI.presentation(surfaces: surfaces, populated: [0], pointer: pointer, preferred: 0,
                             current: current, panels: panels, keepLayout: enabled, headLocked: locked,
-                            tracking: tracking, dragging: dragging) { moves.append($0); return true }
+                            tracking: tracking, now: now, fallbackSince: &fallbackSince,
+                            dragging: dragging) { moves.append($0); return true }
         }
         let workspace = show(mc)
         check(workspace == .workspace && workspace?.kind == .missionControl &&
@@ -666,9 +668,32 @@ func unitChecks() {
               "staggered Dock entry does not pull the pointer to the first ready screen")
         check(show(mc, panels: [0, 2]) == waiting && show(mc, panels: [0, 1, 2]) == waiting,
               "a missing panel or wrong capture index cannot qualify for workspace mode")
-        check(show(partial, current: workspace) == waiting && show([:], current: waiting) == nil &&
+        let trio: Set<Int> = [0, 1, 2]
+        let open = show(three, panels: trio, pointer: 2, now: 10)
+        let closing = show(mc, panels: trio, pointer: 2, current: open, now: 12)
+        let lastPanel: [Int: UI] = [1: .missionControl]
+        let fading = show(lastPanel, panels: trio, pointer: 2, current: closing, now: 12.18)
+        let almostGone = show(lastPanel, panels: trio, pointer: 1, current: fading, now: 12.48)
+        check(closing == workspace && fading == workspace && almostGone == workspace && moves.isEmpty,
+              "three-panel dismissal holds the workspace across repeated partial observations")
+        check(show([:], panels: trio, current: almostGone, now: 12.5) == nil && fallbackSince == nil &&
               show([:], current: workspace) == nil && moves.isEmpty,
-              "partial or direct dismissal restores normal rendering without a warp")
+              "partial or direct dismissal closes immediately without a warp")
+        check(show(partial, current: workspace, now: 20) == workspace &&
+              show(mc, current: workspace, now: 20.3) == workspace && fallbackSince == nil &&
+              show(partial, pointer: 0, current: workspace, now: 21) == workspace,
+              "coverage recovery clears the dismissal timer")
+        check(show(partial, current: workspace, now: 21.7) == workspace &&
+              show(partial, pointer: 0, current: workspace, now: 21.9) == .centered(desired) && moves.isEmpty,
+              "persistent loss fits a surviving surface only when the pointer reaches it")
+        check(show(mc, current: workspace, now: 22) == workspace &&
+              show(lastPanel, current: workspace, now: 23) == workspace &&
+              show(lastPanel, current: workspace, now: 23.6) == .centered(here) && moves.isEmpty,
+              "prolonged partial coverage falls back to the pointed display after the grace period")
+        check(show(mc, current: workspace, now: 24) == workspace &&
+              show(lastPanel, current: workspace, tracking: false, now: 24.1) == .centered(here) &&
+              show([:], current: .centered(here), now: 24.2) == nil && moves.isEmpty,
+              "lost tracking bypasses the grace period without moving the cursor")
         check(show(partial, current: waiting, dragging: true) == waiting && moves.isEmpty &&
               show(partial, current: waiting) == .centered(desired) && moves == [0],
               "persistent partial coverage centers the real surface after a drag ends")
