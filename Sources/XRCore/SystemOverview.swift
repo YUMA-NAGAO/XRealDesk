@@ -6,7 +6,7 @@ public enum SystemOverview: Equatable, Sendable {
     case missionControl, launchpad
 
     /// Mission Control can stop Metal display-link callbacks on the glasses.
-    /// The head-locked screen only needs the desktop refresh rate. Launchpad
+    /// Both Mission Control views use the desktop refresh rate. Launchpad
     /// and normal head tracking continue to use the display link.
     public static func manualFrameInterval(for kind: Self?, displayFPS: Float) -> TimeInterval? {
         guard kind == .missionControl, displayFPS > 0, displayFPS.isFinite else { return nil }
@@ -28,6 +28,54 @@ public enum SystemOverview: Equatable, Sendable {
             self.kind = kind
             self.index = index
         }
+    }
+
+    public enum Presentation: Equatable, Sendable {
+        case centered(Target)
+        case workspace
+        /// Keep gaze and window automation suspended while Dock surfaces settle or a drag ends.
+        case waiting(SystemOverview)
+
+        public var kind: SystemOverview {
+            switch self {
+            case .centered(let target): return target.kind
+            case .workspace: return .missionControl
+            case .waiting(let kind): return kind
+            }
+        }
+
+        public var centeredTarget: Target? {
+            if case .centered(let target) = self { return target }
+            return nil
+        }
+    }
+
+    /// A workspace has no selected display. Entering from an empty Space and
+    /// crossing a panel boundary must leave the pointer and layout alone.
+    public static func presentation(surfaces: [Int: Self], populated: Set<Int>, pointer: Int?,
+                                    preferred: Int?, current: Presentation?, panels: Set<Int>,
+                                    keepLayout: Bool, headLocked: Bool, tracking: Bool,
+                                    dragging: Bool, move: (Int) -> Bool) -> Presentation? {
+        guard !surfaces.isEmpty else { return nil }
+        if keepLayout, !headLocked, tracking, panels.count > 1, !surfaces.values.contains(.launchpad) {
+            if surfaces.count == panels.count, panels.allSatisfy({ surfaces[$0] == .missionControl }) {
+                return .workspace
+            }
+            // Dock surfaces can arrive or disappear one at a time. Give them one
+            // observation before a partial set can trigger a centered-view warp.
+            if current == .workspace || current?.kind != .missionControl { return .waiting(.missionControl) }
+        }
+        // Losing tracking or turning off the option mid-overview is not a fresh
+        // entry. Keep the pointer on its own screen even if that Space is empty.
+        let entering = current?.kind != .missionControl
+        guard let requested = target(surfaces: surfaces, populated: entering ? populated : [],
+                                     pointer: pointer, preferred: preferred, current: current?.centeredTarget)
+        else { return nil }
+        if requested == current?.centeredTarget { return current }
+        guard let active = interactiveTarget(requested, pointer: pointer, surfaces: surfaces,
+                                             dragging: dragging, move: { move(requested.index) })
+        else { return .waiting(requested.kind) }
+        return .centered(active)
     }
 
     /// Never show a different Mission Control display from the one the user can click.

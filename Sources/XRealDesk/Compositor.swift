@@ -5,6 +5,16 @@ import os
 import simd
 import XRCore
 
+/// Read-only inputs to the render loop. The Metal regression test replays head turns
+/// without opening a device or changing the user's calibration.
+protocol CompositorTracking: AnyObject {
+    var pose: GlassesHIDService.Pose? { get }
+    var calibration: GlassesCalibration { get }
+    var sampleRate: Double { get }
+}
+
+extension GlassesHIDService: CompositorTracking {}
+
 /// Renders the glasses view on its own high-priority thread, paced by the glasses' display
 /// (CAMetalDisplayLink). The main thread (UI, settings, display reconfiguration, which can block for
 /// seconds) never delays a frame. The main thread talks to it only through lock-protected
@@ -13,8 +23,11 @@ final class Compositor: NSObject, CAMetalDisplayLinkDelegate, @unchecked Sendabl
 
     struct Config {
         var layout = ScreenLayout()
+        /// Only centered overviews replace the layout. Workspace Mission Control
+        /// uses the same panels, capture indices and projection as the desktop.
         var overviewLayout: ScreenLayout?
         var overviewKind: SystemOverview?
+        var workspaceOverview: Bool { overviewKind == .missionControl && overviewLayout == nil }
         fileprivate var overviewLayer: CAMetalLayer?
         fileprivate var overviewReadyAt: CFTimeInterval = 0
         var style = Renderer.Style()
@@ -115,7 +128,7 @@ final class Compositor: NSObject, CAMetalDisplayLinkDelegate, @unchecked Sendabl
     private let renderer: Renderer
     private let layer: CAMetalLayer
     private let makeOverviewLayer: () -> CAMetalLayer
-    private let hid: GlassesHIDService
+    private let hid: CompositorTracking
     /// Called on the main queue when gaze or `nearView` changes (wakes adaptive main-thread timer).
     var onAttentionChange: (() -> Void)?
     /// Called on the main queue right after the display link parks for Adaptive Idle-Save.
@@ -265,7 +278,7 @@ final class Compositor: NSObject, CAMetalDisplayLinkDelegate, @unchecked Sendabl
             && recentRotation < SpatialMath.radians(0.003)
             && fps == 120 && cfg.adaptiveIdleSave && cfg.style.direct && cfg.style.ecoShader
             && (cfg.mode == .anchored || cfg.mode == .smart)
-            && !cfg.preview && cfg.overviewLayout == nil
+            && !cfg.preview && cfg.overviewKind == nil && cfg.overviewLayout == nil
     }
 
     private var shownSeq: [Int: UInt64] = [:]
@@ -293,7 +306,7 @@ final class Compositor: NSObject, CAMetalDisplayLinkDelegate, @unchecked Sendabl
     private var quietRawMax: Float = 0, quietStabMax: Float = 0
     private var lastMode: TrackingMode?
 
-    init(renderer: Renderer, layer: CAMetalLayer, hid: GlassesHIDService,
+    init(renderer: Renderer, layer: CAMetalLayer, hid: CompositorTracking,
          makeOverviewLayer: @escaping () -> CAMetalLayer = { CAMetalLayer() }) {
         self.renderer = renderer
         self.layer = layer
@@ -645,13 +658,20 @@ final class Compositor: NSObject, CAMetalDisplayLinkDelegate, @unchecked Sendabl
         let cfg = configLock.withLock { $0 }
         // A transition can race a queued callback. Never publish a frame on the wrong layer.
         guard (manualInterval != nil) == (cfg.overviewLayer != nil) else { return }
+        let workspace = cfg.workspaceOverview
+        let centered = cfg.overviewLayout != nil
+        if workspace {
+            // A pointer crossing selects the actual Dock surface immediately. Forget
+            // any previous gaze warp, even if the overview closes during the grace period.
+            cursorLast = nil
+            cursorGlide = nil
+        }
         let now = CACurrentMediaTime()
         // WindowServer can hold the first drawable throughout Mission Control.
         // Keep the desktop underneath and sample the latest capture after Dock settles.
         guard now >= cfg.overviewReadyAt else { return }
         let dt = Float(lastFrameTime > 0 ? min(now - lastFrameTime, 0.1) : 1.0 / 60)
         lastFrameTime = now
-        let inOverview = cfg.overviewLayout != nil
         let layout = cfg.overviewLayout ?? cfg.layout
 
         let nominal = manualInterval ?? (1.0 / Double(targetFPS))
@@ -790,7 +810,7 @@ final class Compositor: NSObject, CAMetalDisplayLinkDelegate, @unchecked Sendabl
         yp2 = yp1; yp1 = ypNow
         lastHead = head
 
-        // Keep the normal layout and anchor intact when showing a single system surface.
+        // Commands always address the normal layout, including while a system surface is centered.
         runCommands(layout: cfg.layout, mode: cfg.mode, now: now)
         if !cfg.layout.panels.isEmpty { focus = min(focus, cfg.layout.panels.count - 1) }
 
@@ -803,7 +823,9 @@ final class Compositor: NSObject, CAMetalDisplayLinkDelegate, @unchecked Sendabl
             anchor = simd_slerp(anchorFrom, anchorTo, e)
             if t >= 1 { anchorAnimStart = 0; anchor = anchorTo }
             smart.reset()
-        } else if inOverview {
+        } else if centered || workspace {
+            // Let the head turn across the workspace without Smart flick/edge-push
+            // or Follow moving the anchor. Resume from this same anchor on close.
             smart.reset()
         } else if cfg.mode == .smoothFollow, tracking {
             smoothFollow(head: head, layout: layout, lag: cfg.followLag, dt: dt)
@@ -822,7 +844,7 @@ final class Compositor: NSObject, CAMetalDisplayLinkDelegate, @unchecked Sendabl
         var viewRot: simd_quatf
         var gaze: Int?
         var gazeHit: (index: Int, uv: SIMD2<Float>)?
-        if inOverview {
+        if centered {
             viewRot = simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
             gaze = layout.panels.first?.index
             cursorGlide = nil
@@ -880,7 +902,7 @@ final class Compositor: NSObject, CAMetalDisplayLinkDelegate, @unchecked Sendabl
         // with no depth cues (both eyes see the same image) reads as the screens warping. A rotation
         // gives the exact parallax where you look and distorts nothing.
         var flatView = simd_float4x4(viewRot)
-        if !inOverview, cfg.neckModel, cfg.mode != .headLocked, !cfg.preview {
+        if !centered, cfg.neckModel, cfg.mode != .headLocked, !cfg.preview {
             let headInLayout = viewNoRoll.inverse                 // head orientation in the layout frame
             let t = headInLayout.act(Compositor.neckToEyes) - Compositor.neckToEyes   // eye offset (m)
             let u = headInLayout.act(SIMD3<Float>(0, 0, -1))      // where you look
@@ -931,7 +953,7 @@ final class Compositor: NSObject, CAMetalDisplayLinkDelegate, @unchecked Sendabl
                       loc.x >= b.minX, loc.x < b.maxX, loc.y >= b.minY, loc.y < b.maxY,
                       b.width > 0, b.height > 0 else { continue }
                 let tip = SIMD2(Float((loc.x - b.minX) / b.width), Float((loc.y - b.minY) / b.height))
-                let (panel, uv) = glideCursor(to: s.index, uv: tip, layout: layout, now: now)
+                let (panel, uv) = workspace ? (s.index, tip) : glideCursor(to: s.index, uv: tip, layout: layout, now: now)
                 let hot = SIMD2(Float(cursorState.hotSpot.x / b.width), Float(cursorState.hotSpot.y / b.height))
                 let size = SIMD2(Float(cursorState.size.width / b.width), Float(cursorState.size.height / b.height))
                 let o = uv - hot
@@ -940,11 +962,13 @@ final class Compositor: NSObject, CAMetalDisplayLinkDelegate, @unchecked Sendabl
                 break
             }
         }
+        let ringIndex = workspace && cursorState.visible && cursorState.image != nil ? cursorPanel : cursorIndex
         let draws = layout.panels.map { p -> Renderer.PanelDraw in
             let wantDim: Float = (multi && gaze != nil && gaze != p.index) ? cfg.focusDim : 0
-            let d = (panelDim[p.index] ?? 0) + (wantDim - (panelDim[p.index] ?? 0)) * ease
+            // Keep every Spaces strip legible while the pointer and gaze can be on different screens.
+            let d = workspace ? 0 : (panelDim[p.index] ?? 0) + (wantDim - (panelDim[p.index] ?? 0)) * ease
             panelDim[p.index] = d
-            let ring: Float = cfg.highlightCursor && multi && p.index == cursorIndex ? 0.9 : 0
+            let ring: Float = cfg.highlightCursor && multi && p.index == ringIndex ? 0.9 : 0
             return Renderer.PanelDraw(index: p.index, panel: p, frame: captures[p.index]?.latestFrame,
                                       highlight: ring, dim: 1 - (1 - baseDim) * (1 - d),
                                       cursorRect: p.index == cursorPanel ? cursorRect : nil)
@@ -981,7 +1005,7 @@ final class Compositor: NSObject, CAMetalDisplayLinkDelegate, @unchecked Sendabl
         // Rolling scan-out: how far the view turns while the display lights the picture top to
         // bottom (one refresh). Only when the view really moves (the stabiliser holds it still for
         // tiny wobble), never in head-locked mode (the screens move with the head there).
-        if !inOverview, cfg.style.scanDirection != 0, tracking, cfg.mode != .headLocked {
+        if !centered, cfg.style.scanDirection != 0, tracking, cfg.mode != .headLocked {
             let t = min(max((viewSpeed - 2) / 6, 0), 1)
             let roll = simd_quatf(angle: -cfg.rollRadians, axis: SIMD3(0, 0, 1))
             scanRotation = roll.act(headRate) * Float(t * t * (3 - 2 * t)) * cfg.scanScale / Float(targetFPS)
@@ -1000,9 +1024,13 @@ final class Compositor: NSObject, CAMetalDisplayLinkDelegate, @unchecked Sendabl
         let unchanged = (!viewMoved || stillNoise) && keyNow == keyDrawn && pendingSnapshot == nil
         // Only the original, tighter test can advance the late-start / park timer.
         unchangedStreak = unchanged && !viewMoved ? unchangedStreak + 1 : 0
+        let targetDrawable = unchanged ? nil : drawable(cfg.overviewLayer ?? layer)
+        // nextDrawable() may block across an exit, re-entry or change of overview
+        // layout. Drop the old frame and its gaze before touching the new session.
+        if manualInterval != nil, configLock.withLock({ $0.version }) != cfg.version { return }
         if unchanged {
             unchangedFrames += 1
-        } else if let target = drawable(cfg.overviewLayer ?? layer), renderer.render(drawable: target, eyes: eyes,
+        } else if let target = targetDrawable, renderer.render(drawable: target, eyes: eyes,
                                   layout: layout, panels: draws, style: cfg.style, motion: pictureMotion, scan: scanRotation,
                                   snapshotTo: pendingSnapshot) {
             pendingSnapshot = nil
@@ -1142,7 +1170,7 @@ final class Compositor: NSObject, CAMetalDisplayLinkDelegate, @unchecked Sendabl
 
         // Adaptive Idle-Save: pause the 120 Hz display link once completely still for >= 1 s
         // (zero wakeups from DisplayLink; 4 Hz heartbeat + instant wake on IMU / capture / pointer / UI).
-        if cfg.adaptiveIdleSave, !cfg.preview,
+        if cfg.adaptiveIdleSave, !cfg.preview, manualInterval == nil,
            unchangedStreak >= Int(targetFPS), now >= parkHoldUntil,
            anchorAnimStart == 0, cursorGlide == nil, traceUntil == 0,
            !(tracking && needsRecenter),

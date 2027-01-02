@@ -632,6 +632,55 @@ func unitChecks() {
               "Launchpad selects its real display during a transition")
         check(UI.target(surfaces: [:], populated: [], pointer: 1, preferred: 0, current: target) == nil,
               "close when the system surfaces disappear")
+
+        print("Mission Control workspace")
+        var moves: [Int] = []
+        func show(_ surfaces: [Int: UI], panels: Set<Int> = [0, 1], pointer: Int? = 1,
+                  current: UI.Presentation? = nil, enabled: Bool = true, locked: Bool = false,
+                  tracking: Bool = true, dragging: Bool = false) -> UI.Presentation? {
+            UI.presentation(surfaces: surfaces, populated: [0], pointer: pointer, preferred: 0,
+                            current: current, panels: panels, keepLayout: enabled, headLocked: locked,
+                            tracking: tracking, dragging: dragging) { moves.append($0); return true }
+        }
+        let workspace = show(mc)
+        check(workspace == .workspace && workspace?.kind == .missionControl &&
+              workspace?.centeredTarget == nil && moves.isEmpty,
+              "two panels keep the empty desktop under the pointer without a warp")
+        check(show(mc, pointer: 0, current: workspace) == workspace &&
+              show(mc, pointer: nil, current: workspace, dragging: true) == workspace && moves.isEmpty,
+              "pointer crossings and drags leave the workspace intact")
+        let three: [Int: UI] = [0: .missionControl, 1: .missionControl, 2: .missionControl]
+        check(show(three, panels: [0, 1, 2], pointer: 2) == .workspace && moves.isEmpty,
+              "all three panels can show their own Mission Control surfaces")
+        check(show(mc, current: workspace, enabled: false) == .centered(here) &&
+              show(mc, current: .centered(here)) == workspace && moves.isEmpty,
+              "toggling the layout preserves the pointer even on an empty screen")
+        check(show(mc, current: workspace, tracking: false) == .centered(here) &&
+              show(mc, pointer: 0, locked: true) == .centered(desired) && moves.isEmpty,
+              "lost tracking and head lock fall back to a centered display")
+        let partial: [Int: UI] = [0: .missionControl]
+        check(show(partial, panels: [0], pointer: 0) == .centered(desired),
+              "a single panel always uses the fitted view")
+        let waiting = show(partial)
+        check(waiting == .waiting(.missionControl) && show(mc, current: waiting) == workspace && moves.isEmpty,
+              "staggered Dock entry does not pull the pointer to the first ready screen")
+        check(show(mc, panels: [0, 2]) == waiting && show(mc, panels: [0, 1, 2]) == waiting,
+              "a missing panel or wrong capture index cannot qualify for workspace mode")
+        check(show(partial, current: workspace) == waiting && show([:], current: waiting) == nil &&
+              show([:], current: workspace) == nil && moves.isEmpty,
+              "partial or direct dismissal restores normal rendering without a warp")
+        check(show(partial, current: waiting, dragging: true) == waiting && moves.isEmpty &&
+              show(partial, current: waiting) == .centered(desired) && moves == [0],
+              "persistent partial coverage centers the real surface after a drag ends")
+        moves = []
+        check(show(mc, enabled: false) == .centered(desired) && moves == [0],
+              "the default mode keeps populated-screen selection")
+        moves = []
+        check(show(lp, current: workspace, dragging: true) == .waiting(.launchpad) && moves.isEmpty &&
+              show([0: .launchpad, 1: .missionControl], current: workspace) == .centered(launch) &&
+              moves == [0] && show(mc, current: .centered(launch)) == workspace,
+              "Launchpad remains single-screen during a workspace transition and respects drags")
+
         var cal = GlassesCalibration()
         cal.centerX -= 44; cal.centerY += 30
         for size in [home.size, virtual.size, CGSize(width: 3440, height: 1440), CGSize(width: 800, height: 1200)] {

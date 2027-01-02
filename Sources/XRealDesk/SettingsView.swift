@@ -168,6 +168,10 @@ struct SettingsView: View {
                 LayoutMap(app: app, live: app.live, settings: settings).frame(height: 150)
                 ScreenChips(app: app, live: app.live, settings: settings)
                 PresetTiles(settings: settings, columns: 6, height: 44)
+                Toggle("Keep screen layout in Mission Control", isOn: $settings.keepMissionControlLayout)
+                Text("Turn your head to see each screen’s overview. The pointer stays where you put it. Mission Control stays centered with one screen or in Locked mode. Launchpad always stays centered.")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
                 Toggle("Include Mac's built-in screen in total count", isOn: $settings.includeMacScreen)
                 Text(settings.includeMacScreen
                      ? "1 screen = Mac only (0 virtual) · 2 screens = Mac + 1 virtual · 3 screens = Mac + 2 virtual. Your Mac display's resolution and settings are never altered."

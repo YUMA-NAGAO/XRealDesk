@@ -127,7 +127,8 @@ final class AppController: ObservableObject {
     private var renderer: Renderer?
     private let cursor = CursorController()
     private let overviewMonitor = OverviewMonitor()
-    private var overview: SystemOverview.Target?
+    private var overview: SystemOverview.Presentation?
+    private var restoreAfterOverview = false
     private let windows = WindowKeeper()
     private var tickCount = 0
     private var slowSeconds = 0
@@ -353,6 +354,7 @@ final class AppController: ObservableObject {
             case "size": if let x = Double(v) { self.settings.screenWidthDegrees = x }
             case "height": if let x = Double(v) { self.settings.tiltDegrees = x }
             case "mode": if let m = TrackingMode(rawValue: v) { self.setMode(m) }
+            case "mcworkspace": if v == "0" || v == "1" { self.settings.keepMissionControlLayout = v == "1" }
             case "lens": self.settings.lensCorrection = v == "1"
             case "warmth": if let x = Double(v) { self.settings.warmth = min(max(x, -1), 1) }
             case "subpixelstrength": if let x = Double(v) { self.settings.subpixelStrength = min(max(x, 0), 1) }
@@ -935,7 +937,7 @@ final class AppController: ObservableObject {
         guard settings.windowMemory, !virtualDisplays.screens.isEmpty else { return }
         // Right after the screens came (back), windows are still where macOS dropped them: saving now
         // would overwrite your layout with the shuffle. Keep the memory as it was.
-        if let r = lastRestoreAt, Date().timeIntervalSince(r) < 30 {
+        if overview != nil || lastRestoreAt.map({ Date().timeIntervalSince($0) < 30 }) == true {
             windows.save()
             windows.suspended = true
             return
@@ -954,6 +956,9 @@ final class AppController: ObservableObject {
     }
 
     private func restoreWindows() {
+        // Arrangement and permission callbacks can arrive while the Dock owns the screen.
+        guard overview == nil else { restoreAfterOverview = true; return }
+        restoreAfterOverview = false
         let vScreens = virtualScreenList
         guard settings.windowMemory, !vScreens.isEmpty else { windows.suspended = false; return }
         lastRestoreAt = Date()
@@ -991,6 +996,7 @@ final class AppController: ObservableObject {
         stopCaptures()
         virtualDisplays.destroyAll()
         resetOverview()
+        restoreAfterOverview = false
         displaySlots = []
         activeScreenCount = 0
         windows.invalidateFocus()
@@ -1819,31 +1825,38 @@ final class AppController: ObservableObject {
     /// Do not activate another app or save the transient shrunken window positions.
     private func updateOverview(_ state: OverviewMonitor.State) {
         guard !preview, !glassesOff, glassesDisplayID != nil, calibration == nil,
-              compositor?.isRunning == true else { resetOverview(); return }
+              let compositor, compositor.isRunning else { resetOverview(); return }
+        defer {
+            if state.surfaces.isEmpty, restoreAfterOverview { restoreWindows() }
+        }
         guard overview != nil || !state.surfaces.isEmpty else { return }
         let pointer = CGEvent(source: nil).flatMap { event in
             displaySlots.first { CGDisplayBounds($0.id).contains(event.location) }?.index
         }
         let now = CACurrentMediaTime()
-        var target = SystemOverview.target(surfaces: state.surfaces, populated: state.populated,
-                                           pointer: pointer, preferred: centerPanelIndex(), current: overview)
-        if let entry = target, entry != overview {
-            target = SystemOverview.interactiveTarget(
-                entry, pointer: pointer, surfaces: state.surfaces,
-                dragging: NSEvent.pressedMouseButtons != 0 || PointerActivity.buttonsDown
-            ) {
-                guard let slot = displaySlots.first(where: { $0.index == entry.index }) else { return false }
-                return cursor.moveCursor(toScreen: slot.id, now: now)
-            }
+        let next = SystemOverview.presentation(
+            surfaces: state.surfaces, populated: state.populated, pointer: pointer,
+            preferred: centerPanelIndex(), current: overview, panels: Set(layout.panels.map(\.index)),
+            keepLayout: settings.keepMissionControlLayout && displaySlots.count == layout.panels.count,
+            headLocked: settings.trackingMode == .headLocked, tracking: compositor.output.tracking,
+            dragging: NSEvent.pressedMouseButtons != 0 || PointerActivity.buttonsDown
+        ) { index in
+            guard let slot = displaySlots.first(where: { $0.index == index }) else { return false }
+            return cursor.moveCursor(toScreen: slot.id, now: now)
         }
-        guard target != overview else { return }
-        overview = target
+        guard next != overview else { return }
+        overview = next
         pendingFocus = nil
         windows.invalidateFocus()
         cursor.holdGaze(until: now + 0.6)
-        if let target {
+        switch next {
+        case .workspace:
+            Log.info("Overview: Mission Control workspace (\(displaySlots.count) panels)")
+        case .centered(let target):
             Log.info("Overview: \(target.kind) on screen \(target.index + 1)")
-        } else {
+        case .waiting:
+            break
+        case nil:
             Log.info("Overview closed")
         }
         pushConfig()
@@ -1923,14 +1936,15 @@ final class AppController: ObservableObject {
         // 3-tier gaze-aware ScreenCaptureKit rate (gazed / peripheral / off-screen) + macOS 26/27 watchdog.
         let checkSize = everySize.due(now)
         let checkHealth = everyHealth.due(now)
-        let throttle = effectiveCaptureThrottle
+        // Every workspace panel shows a live Dock surface, including the Spaces bar.
+        let throttle = effectiveCaptureThrottle && overview != .workspace
         let budget = power.budget
         for c in captures {
             if checkSize, let px = VirtualDisplayManager.pixelSize(of: c.displayID) {
                 c.matchSize(CGSize(width: (px.width * captureScale).rounded(), height: (px.height * captureScale).rounded()))
             }
             if checkHealth { c.checkHealth(now: now) }
-            let isGazed = overview?.index == c.index || !out.tracking || out.gaze == c.index || cursorIndex == c.index || !throttle
+            let isGazed = overview?.centeredTarget?.index == c.index || !out.tracking || out.gaze == c.index || cursorIndex == c.index || !throttle
             if isGazed { lastGazedAt[c.index] = now; lastNearView[c.index] = now }
             else if out.nearView.contains(c.index) { lastNearView[c.index] = now }
 
@@ -1947,7 +1961,7 @@ final class AppController: ObservableObject {
 
         // Keyboard focus follows your eyes, once settled (0.5 s) and not mid-typing (1 s).
         if let pf = pendingFocus {
-            if cursorIndex != pf.screen || !settings.keyboardFollowsGaze {
+            if overview != nil || cursorIndex != pf.screen || !settings.keyboardFollowsGaze {
                 pendingFocus = nil
             } else if now - pf.since >= 0.5, sinceKey >= 1.0 {
                 windows.focus(screen: pf.screen, displayID: pf.display)
@@ -2069,10 +2083,12 @@ final class AppController: ObservableObject {
         let useEcoShader = settings.ecoShader || thermal.forceEcoShader
         var c = Compositor.Config()
         c.layout = layout
-        if let overview, let slot = displaySlots.first(where: { $0.index == overview.index }) {
+        if overview == .workspace {
+            c.overviewKind = .missionControl
+        } else if let target = overview?.centeredTarget, let slot = displaySlots.first(where: { $0.index == target.index }) {
             c.overviewLayout = SystemOverview.layout(index: slot.index, size: slot.pointSize,
                                                       calibration: hid.calibration)
-            if c.overviewLayout != nil { c.overviewKind = overview.kind }
+            if c.overviewLayout != nil { c.overviewKind = target.kind }
         }
         c.style = Renderer.Style(sharpen: effectiveSharpen, cornerRadius: Float(settings.cornerRadius),
                                  supersample: effectiveSupersample, lensCorrection: settings.lensCorrection,

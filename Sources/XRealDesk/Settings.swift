@@ -187,6 +187,7 @@ final class Settings: ObservableObject {
     @Published var curve: Double { didSet { d.set(curve, forKey: "curve") } }
     /// Raise (+) or lower (−) all screens, degrees.
     @Published var tiltDegrees: Double { didSet { d.set(tiltDegrees, forKey: "tiltDegrees") } }
+    @Published var keepMissionControlLayout: Bool { didSet { d.set(keepMissionControlLayout, forKey: "keepMissionControlLayout") } }
 
     // Tracking
     @Published var trackingMode: TrackingMode { didSet { d.set(trackingMode.rawValue, forKey: "trackingMode") } }
@@ -291,6 +292,7 @@ final class Settings: ObservableObject {
             "screenCount": pd.screenCount, "rows": 1, "resolution": ResolutionPreset.default.id, "hiDPI": pd.hiDPI,
             "refreshRate": pd.refreshRate, "virtualRefreshRate": pd.virtualRefreshRate, "glassesIsMain": false,
             "screenWidthDegrees": 33.0, "gapDegrees": 1.5, "curve": 0.55, "tiltDegrees": 0.0,
+            "keepMissionControlLayout": false,
             "trackingMode": TrackingMode.smart.rawValue, "cursorFollowsGaze": true, "useSystemCursor": false, "keyboardFollowsGaze": true, "windowMemory": true,
             "predictionMs": 14.0, "neckModel": true, "scanOut": 1, "stabilityDegrees": 0.0, "followLag": 0.3, "flickSensitivity": 0.5, "smartFlick": false, "rollDegrees": 0.0, "screenDistance": 1.5,
             "sharpen": pd.sharpen, "subpixel": pd.subpixel, "subpixelStrength": 1.0, "warmth": 0.0, "focusDim": 0.25, "brightness": 1.0, "highlightCursorScreen": true, "cornerRadius": 0.018, "renderScale": pd.renderScale, "lensCorrection": true,
@@ -321,6 +323,7 @@ final class Settings: ObservableObject {
         gapDegrees = Self.number(d, "gapDegrees", 0, 10)
         curve = Self.number(d, "curve", 0, 1)
         tiltDegrees = Self.number(d, "tiltDegrees", -30, 30)
+        keepMissionControlLayout = d.bool(forKey: "keepMissionControlLayout")
         trackingMode = TrackingMode(rawValue: d.string(forKey: "trackingMode") ?? "") ?? .smart
         cursorFollowsGaze = d.bool(forKey: "cursorFollowsGaze")
         useSystemCursor = d.bool(forKey: "useSystemCursor")
