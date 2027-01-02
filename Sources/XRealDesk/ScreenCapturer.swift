@@ -63,7 +63,6 @@ final class DisplayCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     private var sampleSource: ObjectIdentifier?
     private var cachedSize = (0, 0)
     private let frameLock = OSAllocatedUnfairLock<Frame?>(initialState: nil)
-    private let statusLock = OSAllocatedUnfairLock<Status>(initialState: .starting)
     private var seq: UInt64 = 0   // sample-handler queue only
 
     /// Optional callback fired when a new frame arrives (for waking a paused compositor).
@@ -84,11 +83,14 @@ final class DisplayCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     }
 
     private struct Control {
+        var status: Status = .starting
         var stream: SCStream?
         // Set before startCapture() so the first callback can publish before stream is installed.
         var expectedSource: ObjectIdentifier?
         var wantRunning = false
         var generation = 0
+        /// Armed only after SCK's initial display lookup retries run out.
+        var retryDisplayAt: CFTimeInterval?
         var restartCount = 0
         var width = 0
         var height = 0
@@ -115,7 +117,7 @@ final class DisplayCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     private let statsLock = OSAllocatedUnfairLock(initialState: Stats())
     private var lastArrival: CFTimeInterval = 0   // sample-handler queue only
     func takeStats() -> Stats { statsLock.withLock { s in defer { s = Stats() }; return s } }
-    var status: Status { statusLock.withLock { $0 } }
+    var status: Status { control.withLock { $0.status } }
     var currentTargetFPS: Int { control.withLock { $0.targetFPS } }
 
     init(displayID: CGDirectDisplayID, index: Int, device: MTLDevice, refreshRate: Int,
@@ -139,6 +141,7 @@ final class DisplayCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         let gen = control.withLock { c -> Int in
             c.wantRunning = true
             c.generation += 1
+            c.retryDisplayAt = nil
             c.restartCount = 0
             c.startedAt = CACurrentMediaTime()
             c.framesSinceStart = 0
@@ -282,22 +285,33 @@ final class DisplayCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     }
 
     /// macOS 26/27 ScreenCaptureKit watchdog: detects silent WindowServer detach (0 frames after 4 s)
-    /// and retries any pending window-exclusion filter sync.
+    /// and retries any pending window-exclusion filter sync or missing display.
     @discardableResult
     func checkHealth(now: CFTimeInterval = CACurrentMediaTime()) -> Bool {
         kickFilterSync()
-        let shouldRestart = control.withLock { c -> Bool in
-            guard c.wantRunning, c.stream != nil else { return false }
-            guard now - c.lastWatchdogRestartAt > 8.0 else { return false }
+        enum Recovery { case probeDisplay(Int), restart }
+        let recovery = control.withLock { c -> Recovery? in
+            guard c.wantRunning else { return nil }
+            guard c.stream != nil else {
+                guard let deadline = c.retryDisplayAt, now >= deadline else { return nil }
+                c.retryDisplayAt = nil  // No second probe while the lookup is in flight.
+                return .probeDisplay(c.generation)
+            }
+            guard now - c.lastWatchdogRestartAt > 8.0 else { return nil }
             if c.framesSinceStart == 0, c.startedAt > 0, now - c.startedAt > 4.0 {
                 c.lastWatchdogRestartAt = now
-                return true
+                return .restart
             }
-            return false
+            return nil
         }
-        guard shouldRestart else { return true }
-        Log.info("Screen \(index + 1): SCStream wedged with 0 frames (macOS 26/27 virtual display detach); rebuilding capture")
-        restartStream()
+        switch recovery {
+        case nil: return true
+        case .probeDisplay(let gen):
+            Task { await self.startStream(generation: gen, attempt: 0, probe: true) }
+        case .restart:
+            Log.info("Screen \(index + 1): SCStream wedged with 0 frames (macOS 26/27 virtual display detach); rebuilding capture")
+            restartStream()
+        }
         return false
     }
 
@@ -308,6 +322,7 @@ final class DisplayCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             c.stream = nil
             switchSampleSource(to: nil, control: &c)
             c.generation += 1
+            c.retryDisplayAt = nil
             c.startedAt = CACurrentMediaTime()
             c.framesSinceStart = 0
             return (old, c.generation)
@@ -323,27 +338,39 @@ final class DisplayCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         let s = control.withLock { c -> SCStream? in
             c.wantRunning = false
             c.generation += 1
+            c.retryDisplayAt = nil
+            c.status = .stopped
             switchSampleSource(to: nil, control: &c)
             defer { c.stream = nil }
             return c.stream
         }
         frameLock.withLock { $0 = nil }
-        statusLock.withLock { $0 = .stopped }
         Task { try? await s?.stopCapture() }
     }
 
-    private func startStream(generation gen: Int, attempt: Int) async {
-        guard isCurrent(gen) else { return }
-        statusLock.withLock { $0 = .starting }
+    private func startStream(generation gen: Int, attempt: Int, probe: Bool = false) async {
+        guard control.withLock({ c in
+            guard c.wantRunning, c.generation == gen else { return false }
+            if !probe { c.status = .starting }
+            return true
+        }) else { return }
+        if probe {
+            guard CGDisplayIsOnline(displayID) != 0, CGDisplayIsActive(displayID) != 0,
+                  CGDisplayIsAsleep(displayID) == 0, CGPreflightScreenCaptureAccess() else {
+                waitForDisplay(generation: gen, report: false)
+                return
+            }
+            guard isCurrent(gen) else { return }
+        }
         do {
             let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
             guard isCurrent(gen) else { return }
             guard let display = content.displays.first(where: { $0.displayID == displayID }) else {
-                if attempt < 40 {
+                if !probe, attempt < 40 {
                     try? await Task.sleep(nanoseconds: 250_000_000)
                     await startStream(generation: gen, attempt: attempt + 1)
                 } else {
-                    fail("Display \(displayID) never became capturable")
+                    waitForDisplay(generation: gen, report: !probe)
                 }
                 return
             }
@@ -368,6 +395,7 @@ final class DisplayCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             let installed = control.withLock { c -> Bool in
                 guard c.wantRunning && c.generation == gen else { return false }
                 c.stream = s
+                c.status = .running
                 c.width = w
                 c.height = h
                 c.appliedWindows = applied
@@ -381,25 +409,39 @@ final class DisplayCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
                 reconfigure { _ in true }
             }
             kickFilterSync()
-            statusLock.withLock { $0 = .running }
             Log.info("Capturing screen \(index + 1) (display \(displayID)) at \(w)x\(h)\(ecoBuiltIn ? " eco-cap" : "") (target \(initialFPS) fps, queueDepth \(queueDepth), excluded \(applied.count) win)")
         } catch {
-            control.withLock { c in
-                if c.generation == gen { switchSampleSource(to: nil, control: &c) }
-            }
+            guard control.withLock({ c in
+                guard c.wantRunning, c.generation == gen else { return false }
+                switchSampleSource(to: nil, control: &c)
+                return true
+            }) else { return }
             let ns = error as NSError
             Log.error("Capture start failed for screen \(index + 1): \(ns.domain) \(ns.code) \(ns.localizedDescription)")
             if !CGPreflightScreenCaptureAccess() {
-                fail("Screen Recording permission is needed")
-                return
+                let msg = "Screen Recording permission is needed"
+                control.withLock { c in
+                    if c.wantRunning, c.generation == gen { c.status = .failed(msg) }
+                }
+                Log.error("Screen \(index + 1): \(msg)")
+            } else if probe {
+                // A transient SCK error during recovery must not restart the fast startup loop.
+                waitForDisplay(generation: gen, report: false)
+            } else {
+                await scheduleRestart(generation: gen)
             }
-            await scheduleRestart(generation: gen)
         }
     }
 
-    private func fail(_ msg: String) {
-        Log.error("Screen \(index + 1): \(msg)")
-        statusLock.withLock { $0 = .failed(msg) }
+    private func waitForDisplay(generation gen: Int, report: Bool) {
+        let msg = "Display \(displayID) never became capturable"
+        let current = control.withLock { c -> Bool in
+            guard c.wantRunning, c.generation == gen, c.stream == nil else { return false }
+            c.status = .failed(msg)
+            c.retryDisplayAt = CACurrentMediaTime() + 8
+            return true
+        }
+        if current && report { Log.error("Screen \(index + 1): \(msg)") }
     }
 
     private func scheduleRestart(generation gen: Int) async {
