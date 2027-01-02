@@ -608,15 +608,11 @@ public enum RendererShaders {
     struct EcoVOut {
         float4 position [[position]];
         float2 uv [[user(uv)]];
-        half3 k [[user(k), flat]];
-        half3 kg [[user(kg), flat]];
         float clip [[clip_distance]] [4];
     };
     struct EcoIn {
         float4 position [[position]];
         float2 uv [[user(uv), center_no_perspective]];
-        half3 k [[user(k), flat]];
-        half3 kg [[user(kg), flat]];
     };
     constexpr sampler ecoLin(filter::linear, address::clamp_to_edge);
 
@@ -638,9 +634,6 @@ public enum RendererShaders {
         EcoVOut o;
         o.position = float4(px.x / g.eyeSize.x * 2.0 - 1.0, 1.0 - px.y / g.eyeSize.y * 2.0, 0.0, 1.0);
         o.uv = uv;
-        float3 k = (1.0 - p.dim) * u.white.rgb;
-        o.k = half3(k);
-        o.kg = half3(pow(max(k, 1e-4), 1.0 / 2.4));
         o.clip[0] = bad ? -1e6 : uv.x + m.x;
         o.clip[1] = bad ? -1e6 : 1.0 + m.x - uv.x;
         o.clip[2] = bad ? -1e6 : uv.y + m.y;
@@ -686,7 +679,11 @@ public enum RendererShaders {
                 c = cc.rgb + c * (1.0h - cc.a);
             }
         }
-        half3 e = max(in.k * c, in.kg * (c + 0.055h) - 0.055h);
+        // These gains are constant for the draw. Derive them from the uniforms here so
+        // the vertex grid need not carry six extra half values for every vertex.
+        float3 k = (1.0 - p.dim) * u.white.rgb;
+        half3 kg = half3(pow(max(k, 1e-4), 1.0 / 2.4));
+        half3 e = max(half3(k) * c, kg * (c + 0.055h) - 0.055h);
         float2 size = float2(p.width / p.panelHeight, 1.0);
         float2 q = abs((uv - 0.5) * size) - (size * 0.5 - u.cornerRadius);
         float aa = max(max(length(dx * size), length(dy * size)), 1e-5);
