@@ -16,6 +16,7 @@ final class Compositor: NSObject, CAMetalDisplayLinkDelegate, @unchecked Sendabl
         var overviewLayout: ScreenLayout?
         var overviewKind: SystemOverview?
         fileprivate var overviewLayer: CAMetalLayer?
+        fileprivate var overviewReadyAt: CFTimeInterval = 0
         var style = Renderer.Style()
         var mode: TrackingMode = .anchored
         var predictionSeconds: Double = 0.014
@@ -329,10 +330,12 @@ final class Compositor: NSObject, CAMetalDisplayLinkDelegate, @unchecked Sendabl
         }
         let clockChanged = configLock.withLockUnchecked { c in
             let toggle = (c.overviewKind == .missionControl) != (config.overviewKind == .missionControl)
+            let readyAt = toggle && manual != nil ? CACurrentMediaTime() + 0.35 : c.overviewReadyAt
             let version = c.version + 1
             c = config
             c.version = version
             c.overviewLayer = manual
+            c.overviewReadyAt = manual == nil ? 0 : readyAt
             return toggle
         }
         wake()
@@ -643,6 +646,9 @@ final class Compositor: NSObject, CAMetalDisplayLinkDelegate, @unchecked Sendabl
         // A transition can race a queued callback. Never publish a frame on the wrong layer.
         guard (manualInterval != nil) == (cfg.overviewLayer != nil) else { return }
         let now = CACurrentMediaTime()
+        // WindowServer can hold the first drawable throughout Mission Control.
+        // Keep the desktop underneath and sample the latest capture after Dock settles.
+        guard now >= cfg.overviewReadyAt else { return }
         let dt = Float(lastFrameTime > 0 ? min(now - lastFrameTime, 0.1) : 1.0 / 60)
         lastFrameTime = now
         let inOverview = cfg.overviewLayout != nil

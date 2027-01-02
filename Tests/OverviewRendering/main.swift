@@ -18,9 +18,11 @@ final class MeteredLayer: CAMetalLayer {
     let deny = OSAllocatedUnfairLock(initialState: 0)
     let missed = OSAllocatedUnfairLock(initialState: 0)
     let simulatedWait = OSAllocatedUnfairLock(initialState: 0.0)
+    let earliestRequest = OSAllocatedUnfairLock(initialState: 0.0)
     let waiting = DispatchSemaphore(value: 0)
 
     override func nextDrawable() -> CAMetalDrawable? {
+        precondition(CACurrentMediaTime() >= earliestRequest.withLock { $0 }, "Drew during the Dock transition")
         let delay = simulatedWait.withLock { $0 }
         if delay > 0 {
             // Simulate the bounded wait for a drawable while the host stops.
@@ -104,6 +106,9 @@ config.adaptiveIdleSave = true
 config.mode = .headLocked
 
 func switchTo(_ kind: SystemOverview?, screen: Int) {
+    if kind == .missionControl && config.overviewKind != .missionControl {
+        manual.earliestRequest.withLock { $0 = CACurrentMediaTime() + 0.35 }
+    }
     config.overviewKind = kind
     config.overviewLayout = kind.flatMap { _ in
         SystemOverview.layout(index: screen, size: CGSize(width: 1440, height: 900), calibration: hid.calibration)
