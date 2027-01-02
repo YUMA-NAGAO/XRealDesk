@@ -112,14 +112,11 @@ func gpuBench() {
     time("lens off (cost of the lens map), yours", screens: hi) { $0.lensOn = 0 }
 
     // 120Hz Ultra-Eco shader benchmark (24px vertex grid + clip_distance culling + FP16 ecoShade)
-    let epd = MTLRenderPipelineDescriptor()
-    epd.vertexFunction = lib.makeFunction(name: "directEcoVertex")
-    epd.fragmentFunction = lib.makeFunction(name: "directEcoFragment")
-    epd.colorAttachments[0].pixelFormat = .bgra8Unorm_srgb
-    let ecoPipe = try! device.makeRenderPipelineState(descriptor: epd)
+    let eco = try! RendererShaders.EcoPipelines(library: lib, pixelFormat: .bgra8Unorm_srgb)
+    if eco.sharpened == nil { print("Fixed CAS pipeline unavailable, using the standard Eco filter") }
     let loLinear = lo.map(linear)
     func timeEco(_ name: String, screens: [MTLTexture], layout ecoL: ScreenLayout = layout, yaw: Float = 0,
-                 _ configure: (inout RendererShaders.DirectUniforms) -> Void) {
+                 compareStandard: Bool = false, _ configure: (inout RendererShaders.DirectUniforms) -> Void) {
         let ecoPanels = ecoL.panels.map { p in
             RendererShaders.DirectPanel(arcCenter: p.arcCenter, height: p.height, width: p.size.x, panelHeight: p.size.y,
                                         highlight: p.index == 0 ? 1 : 0, dim: 0, hasTexture: 1, hasCursor: 0, cursorRect: .zero)
@@ -132,17 +129,22 @@ func gpuBench() {
             cornerRadius: 0.018, sharpen: 0.2, quality: 1, panelCount: Float(ecoPanels.count),
             subpixel: 0, subpixelStrength: 1, frame: 0, motion: 0, dither: 0)
         configure(&u)
+        let ecoPipe = eco.select(subpixel: Int(u.subpixel), sharpen: u.sharpen, motion: u.motion)
+        let paired = compareStandard && ecoPipe !== eco.standard
         var grid = RendererShaders.EcoGrid(eyeSize: SIMD2(1920, 1080), cell: 24)
         let cols = (1920 + 23) / 24, rows = (1080 + 23) / 24
-        var ms: [Double] = []
-        for f in 0..<70 {
+        var ms: [Double] = [], reference: [Double] = []
+        // Alternate AB/BA for the same frame to limit GPU frequency bias between runs.
+        for pass in 0..<(paired ? 140 : 70) {
+            let f = paired ? pass / 2 : pass
+            let baseline = paired && (pass % 4 == 1 || pass % 4 == 2)
             u.frame = Float(f)
             let rp = MTLRenderPassDescriptor()
             rp.colorAttachments[0].texture = out; rp.colorAttachments[0].loadAction = .clear
             rp.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
             rp.colorAttachments[0].storeAction = .store
             let cb = queue.makeCommandBuffer()!, enc = cb.makeRenderCommandEncoder(descriptor: rp)!
-            enc.setRenderPipelineState(ecoPipe)
+            enc.setRenderPipelineState(baseline ? eco.standard : ecoPipe)
             enc.setVertexSamplerState(lin, index: 1)
             enc.setVertexBytes(&u, length: MemoryLayout<RendererShaders.DirectUniforms>.stride, index: 0)
             enc.setFragmentBytes(&u, length: MemoryLayout<RendererShaders.DirectUniforms>.stride, index: 0)
@@ -156,16 +158,32 @@ func gpuBench() {
                 enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 2 * (cols + 1), instanceCount: rows)
             }
             enc.endEncoding(); cb.commit(); cb.waitUntilCompleted()
-            if f >= 10 { ms.append((cb.gpuEndTime - cb.gpuStartTime) * 1000) }
+            guard cb.status == .completed, cb.error == nil else {
+                fputs("\(name) pass \(pass) failed (status \(cb.status.rawValue), error \(String(describing: cb.error)))\n", stderr)
+                exit(EXIT_FAILURE)
+            }
+            let start = cb.gpuStartTime, end = cb.gpuEndTime
+            guard start.isFinite, end.isFinite, start > 0, end > start else {
+                fputs("\(name) pass \(pass) has invalid GPU timestamps (\(start), \(end))\n", stderr)
+                exit(EXIT_FAILURE)
+            }
+            if f >= 10 {
+                let elapsed = (end - start) * 1000
+                if baseline { reference.append(elapsed) } else { ms.append(elapsed) }
+            }
         }
         ms.sort()
         let med = ms[ms.count / 2], p90 = ms[ms.count * 9 / 10]
-        let m1Proj = med * 2.5
-        print(String(format: "  %-52@ %5.2f ms median, %5.2f p90  (M1 est %.2f ms = %.0f%% of 120Hz)",
-                     name as NSString, med, p90, m1Proj, m1Proj / 0.0833))
+        print(String(format: "  %-52@ %.3f ms median, %.3f ms p90  (%.1f%% of a 120Hz frame)",
+                     name as NSString, med, p90, 100 * med / (1000.0 / 120)))
+        if paired {
+            reference.sort()
+            print(String(format: "    Paired standard Eco: %.3f ms median, %.3f p90; selected %.3f ms median",
+                         reference[reference.count / 2], reference[reference.count * 9 / 10], med))
+        }
     }
-    print("\n120Hz Ultra-Eco shader (24px vertex grid + clip_distance culling + FP16):")
-    timeEco("ECO 1x LINEAR, sharpen 0.2, still (M1 120Hz default)", screens: loLinear) { _ in }
+    print("\n120Hz Ultra-Eco shader on \(device.name) (measured GPU time):")
+    timeEco("ECO 1x LINEAR, sharpen 0.2, still (M1 120Hz default)", screens: loLinear, compareStandard: true) { _ in }
     timeEco("ECO 1x LINEAR, turning (motion 1)", screens: loLinear) { $0.motion = 1 }
     timeEco("ECO HiDPI LINEAR, sharpen 0.2, still", screens: hiLinear) { _ in }
     timeEco("ECO HiDPI LINEAR, subpixel BGR + CAS, still", screens: hiLinear) { $0.subpixel = 2; $0.sharpen = 0.5 }

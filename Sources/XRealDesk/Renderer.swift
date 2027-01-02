@@ -115,7 +115,7 @@ final class Renderer {
     private let pipeline: MTLRenderPipelineState
     private let warpPipeline: MTLRenderPipelineState
     private let directPipelines: RendererShaders.DirectPipelines
-    private let directEcoPipeline: MTLRenderPipelineState
+    private let directEcoPipelines: RendererShaders.EcoPipelines
     private let dummyTexture: MTLTexture
     private var cursorGammaTexture: MTLTexture?
     private var motion: Float = 0          // 0 still … 1 moving (render thread)
@@ -171,11 +171,7 @@ final class Renderer {
             if directPipelines.fullStrength == nil {
                 Log.info("Full-strength subpixel pipeline unavailable, using the standard filter")
             }
-            let ed = MTLRenderPipelineDescriptor()
-            ed.vertexFunction = lib.makeFunction(name: "directEcoVertex")
-            ed.fragmentFunction = lib.makeFunction(name: "directEcoFragment")
-            ed.colorAttachments[0].pixelFormat = pixelFormat
-            directEcoPipeline = try device.makeRenderPipelineState(descriptor: ed)
+            directEcoPipelines = try RendererShaders.EcoPipelines(library: lib, pixelFormat: pixelFormat)
         } catch {
             Log.error("Metal pipeline: \(error)")
             return nil
@@ -513,7 +509,8 @@ final class Renderer {
         rp.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
         rp.colorAttachments[0].storeAction = .store
         guard let enc = cb.makeRenderCommandEncoder(descriptor: rp) else { return }
-        enc.setRenderPipelineState(directEcoPipeline)
+        let ecoMotion = style.motionAdaptive ? motion : 0
+        enc.setRenderPipelineState(directEcoPipelines.select(subpixel: style.subpixel, sharpen: style.sharpen, motion: ecoMotion))
         enc.setVertexSamplerState(linearSampler, index: 1)
         enc.setFragmentTexture(cursorGammaTexture ?? dummyTexture, index: 1)
         let radius = layout.radius.isFinite ? layout.radius : 0
@@ -533,7 +530,7 @@ final class Renderer {
                 radius: radius, distance: layout.distance, cornerRadius: style.cornerRadius,
                 sharpen: style.sharpen, quality: style.supersample, panelCount: Float(slots.count),
                 subpixel: Float(style.subpixel), subpixelStrength: style.subpixelStrength,
-                frame: Float(frameIndex % 64), motion: style.motionAdaptive ? motion : 0,
+                frame: Float(frameIndex % 64), motion: ecoMotion,
                 dither: (style.dither && (style.white != SIMD3(1, 1, 1) || slots.contains { $0.dim > 0.001 })) ? 1 : 0,
                 white: SIMD4(style.white, 1)
             )
