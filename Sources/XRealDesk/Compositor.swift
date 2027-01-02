@@ -15,6 +15,7 @@ final class Compositor: NSObject, CAMetalDisplayLinkDelegate, @unchecked Sendabl
         var layout = ScreenLayout()
         var overviewLayout: ScreenLayout?
         var overviewKind: SystemOverview?
+        fileprivate var overviewLayer: CAMetalLayer?
         var style = Renderer.Style()
         var mode: TrackingMode = .anchored
         var predictionSeconds: Double = 0.014
@@ -112,6 +113,7 @@ final class Compositor: NSObject, CAMetalDisplayLinkDelegate, @unchecked Sendabl
 
     private let renderer: Renderer
     private let layer: CAMetalLayer
+    private let makeOverviewLayer: () -> CAMetalLayer
     private let hid: GlassesHIDService
     /// Called on the main queue when gaze or `nearView` changes (wakes adaptive main-thread timer).
     var onAttentionChange: (() -> Void)?
@@ -290,10 +292,12 @@ final class Compositor: NSObject, CAMetalDisplayLinkDelegate, @unchecked Sendabl
     private var quietRawMax: Float = 0, quietStabMax: Float = 0
     private var lastMode: TrackingMode?
 
-    init(renderer: Renderer, layer: CAMetalLayer, hid: GlassesHIDService) {
+    init(renderer: Renderer, layer: CAMetalLayer, hid: GlassesHIDService,
+         makeOverviewLayer: @escaping () -> CAMetalLayer = { CAMetalLayer() }) {
         self.renderer = renderer
         self.layer = layer
         self.hid = hid
+        self.makeOverviewLayer = makeOverviewLayer
     }
 
     // MARK: Main-thread API
@@ -301,11 +305,34 @@ final class Compositor: NSObject, CAMetalDisplayLinkDelegate, @unchecked Sendabl
     /// The config and its version change together (one lock): a frame can never draw an old config
     /// under the new version, which the unchanged-frame check would then keep on screen.
     func update(_ config: Config) {
-        let clockChanged = configLock.withLock { c in
+        // Switching a single swap queue between CAMetalDisplayLink and nextDrawable()
+        // can block for a second on entry and leave the link silent on exit. Give
+        // Mission Control its own temporary queue, below any existing HUD layers.
+        let previous = configLock.withLockUnchecked { $0.overviewLayer }
+        let manual = config.overviewKind == .missionControl ? (previous ?? makeOverviewLayer()) : nil
+        if manual !== previous {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            previous?.removeFromSuperlayer()
+            if let manual {
+                manual.device = layer.device
+                manual.pixelFormat = layer.pixelFormat
+                manual.colorspace = layer.colorspace
+                manual.frame = layer.bounds
+                manual.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
+                manual.contentsScale = layer.contentsScale
+                manual.drawableSize = layer.drawableSize
+                manual.allowsNextDrawableTimeout = true
+                layer.insertSublayer(manual, at: 0)
+            }
+            CATransaction.commit()
+        }
+        let clockChanged = configLock.withLockUnchecked { c in
             let toggle = (c.overviewKind == .missionControl) != (config.overviewKind == .missionControl)
             let version = c.version + 1
             c = config
             c.version = version
+            c.overviewLayer = manual
             return toggle
         }
         wake()
@@ -564,8 +591,8 @@ final class Compositor: NSObject, CAMetalDisplayLinkDelegate, @unchecked Sendabl
                 }
                 let now = CACurrentMediaTime()
                 autoreleasepool {
-                    frame(presentAt: now + interval, deadline: now, manualInterval: interval) {
-                        guard ctx.isAlive, let drawable = self.layer.nextDrawable(), ctx.isAlive else { return nil }
+                    frame(presentAt: now + interval, deadline: now, manualInterval: interval) { target in
+                        guard ctx.isAlive, let drawable = target.nextDrawable(), ctx.isAlive else { return nil }
                         return drawable
                     }
                 }
@@ -603,16 +630,18 @@ final class Compositor: NSObject, CAMetalDisplayLinkDelegate, @unchecked Sendabl
     private let frameMutex = NSLock()
 
     func metalDisplayLink(_ link: CAMetalDisplayLink, needsUpdate update: CAMetalDisplayLink.Update) {
-        frame(presentAt: update.targetPresentationTimestamp, deadline: update.targetTimestamp, drawable: { update.drawable })
+        frame(presentAt: update.targetPresentationTimestamp, deadline: update.targetTimestamp, drawable: { _ in update.drawable })
     }
 
     /// One frame. `presentAt`: when it reaches the glasses; `deadline`: when rendering must be done.
     private func frame(presentAt: CFTimeInterval, deadline: CFTimeInterval,
-                       manualInterval: TimeInterval? = nil, drawable: () -> CAMetalDrawable?) {
+                       manualInterval: TimeInterval? = nil, drawable: (CAMetalLayer) -> CAMetalDrawable?) {
         frameMutex.lock()
         defer { frameMutex.unlock() }
         let wakeSeqAtStart = parkLock.withLockUnchecked { $0.wakeSeq }
         let cfg = configLock.withLock { $0 }
+        // A transition can race a queued callback. Never publish a frame on the wrong layer.
+        guard (manualInterval != nil) == (cfg.overviewLayer != nil) else { return }
         let now = CACurrentMediaTime()
         let dt = Float(lastFrameTime > 0 ? min(now - lastFrameTime, 0.1) : 1.0 / 60)
         lastFrameTime = now
@@ -967,7 +996,7 @@ final class Compositor: NSObject, CAMetalDisplayLinkDelegate, @unchecked Sendabl
         unchangedStreak = unchanged && !viewMoved ? unchangedStreak + 1 : 0
         if unchanged {
             unchangedFrames += 1
-        } else if let target = drawable(), renderer.render(drawable: target, eyes: eyes,
+        } else if let target = drawable(cfg.overviewLayer ?? layer), renderer.render(drawable: target, eyes: eyes,
                                   layout: layout, panels: draws, style: cfg.style, motion: pictureMotion, scan: scanRotation,
                                   snapshotTo: pendingSnapshot) {
             pendingSnapshot = nil

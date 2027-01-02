@@ -95,7 +95,8 @@ layer.drawableSize = rect.size
 
 let renderer = Renderer(device: device, pixelFormat: .bgra8Unorm_srgb)!
 let hid = GlassesHIDService(cacheDirectory: nil)
-let compositor = Compositor(renderer: renderer, layer: layer, hid: hid)
+let manual = MeteredLayer()
+let compositor = Compositor(renderer: renderer, layer: layer, hid: hid) { manual }
 var config = Compositor.Config()
 config.layout = ScreenLayout(count: 1, rows: 1, widthDegrees: 24, aspect: 1.6, gapDegrees: 0, curve: 0)
 config.style.direct = true
@@ -108,6 +109,7 @@ func switchTo(_ kind: SystemOverview?, screen: Int) {
         SystemOverview.layout(index: screen, size: CGSize(width: 1440, height: 900), calibration: hid.calibration)
     }
     compositor.update(config)
+    precondition(kind == .missionControl ? manual.superlayer === layer : manual.superlayer == nil)
 }
 
 func stopDuringWait() -> Bool {
@@ -115,9 +117,9 @@ func stopDuringWait() -> Bool {
         switchTo(.missionControl, screen: 1)
         switchTo(nil, screen: 0)
     }
-    layer.simulatedWait.withLock { $0 = 1 }
+    manual.simulatedWait.withLock { $0 = 1 }
     switchTo(.missionControl, screen: 1)
-    let didEnter = layer.waiting.wait(timeout: .now() + 1) == .success
+    let didEnter = manual.waiting.wait(timeout: .now() + 1) == .success
     let before = CACurrentMediaTime()
     let ok = compositor.stop()
     let elapsed = CACurrentMediaTime() - before
@@ -126,13 +128,13 @@ func stopDuringWait() -> Bool {
 
     // Also exercise a late exit beyond the normal timeout. The old loop must
     // acknowledge shutdown before that renderer can be reused.
-    layer.simulatedWait.withLock { $0 = 2.2 }
+    manual.simulatedWait.withLock { $0 = 2.2 }
     switchTo(.missionControl, screen: 0)
     compositor.start(fps: 60)
-    guard layer.waiting.wait(timeout: .now() + 1) == .success else { return false }
+    guard manual.waiting.wait(timeout: .now() + 1) == .success else { return false }
     let timedOut = !compositor.stop()
-    layer.simulatedWait.withLock { $0 = 0 }
-    layer.shown.withLock { $0 = 0 }
+    manual.simulatedWait.withLock { $0 = 0 }
+    manual.shown.withLock { $0 = 0 }
     switchTo(.missionControl, screen: 1)
     compositor.start(fps: 50)
     compositor.start(fps: 60)
@@ -161,7 +163,7 @@ let ticker = Timer.scheduledTimer(withTimeInterval: 1.0 / 30, repeats: true) { t
         if output.gaze != current.screen || output.needsResync { failed = true }
     }
     guard now - entered >= current.seconds else { return }
-    let count = layer.shown.withLock { value in
+    let count = manual.shown.withLock { value in
         defer { value = 0 }
         return value
     }
@@ -171,7 +173,7 @@ let ticker = Timer.scheduledTimer(withTimeInterval: 1.0 / 30, repeats: true) { t
     if current.kind == .missionControl && count < 10 { failed = true }
     phase += 1
     if phase == phases.count {
-        if layer.missed.withLock({ $0 }) != 6 { failed = true }
+        if manual.missed.withLock({ $0 }) != 6 { failed = true }
         ticker.invalidate()
         if !stopDuringWait() { failed = true }
         let resumedAt = CACurrentMediaTime()
@@ -183,7 +185,7 @@ let ticker = Timer.scheduledTimer(withTimeInterval: 1.0 / 30, repeats: true) { t
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) {
             changes.invalidate()
             let resumed = compositor.output
-            let presented = layer.shown.withLock { $0 }
+            let presented = manual.shown.withLock { $0 }
             let age = CACurrentMediaTime() - resumed.lastFrameAt
             if resumed.lastFrameAt <= resumedAt || age > 0.45 || resumed.gaze != 1 || presented < 10 { failed = true }
             print("Post-timeout presentations", presented, "age", Int(age * 1000), "ms", "screen", resumed.gaze ?? -1)
@@ -196,7 +198,7 @@ let ticker = Timer.scheduledTimer(withTimeInterval: 1.0 / 30, repeats: true) { t
     entered = now
     samples = 0
     maxAge = 0
-    if phase == 2 { layer.deny.withLock { $0 = 6 } }
+    if phase == 2 { manual.deny.withLock { $0 = 6 } }
     switchTo(phases[phase].kind, screen: phases[phase].screen)
 }
 app.run()
