@@ -7,7 +7,7 @@ SRC_APP="$SCRIPT_DIR/XRealDesk.app"
 DEST_APP="/Applications/XRealDesk.app"
 
 echo "============================================================"
-echo "  XRealDesk 1.2.5 インストーラー (macOS 27 / M1 Air 120Hz省電力版)"
+echo "  XRealDesk 1.2.6 インストーラー（ローカルビルド用キット）"
 echo "============================================================"
 echo ""
 

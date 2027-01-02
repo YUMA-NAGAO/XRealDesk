@@ -1,6 +1,12 @@
 <p align="center"><img src="docs/readme-banner.png" width="100%" alt="XRealDesk · Your Mac screens, in your glasses."></p>
 
-## XRealDesk 1.2.6 (local preview)
+## XRealDesk 1.2.6
+
+**[Download the macOS app](https://github.com/YUMA-NAGAO/XRealDesk/releases/download/v1.2.6/XRealDesk-1.2.6-macOS-arm64.dmg)** · Apple silicon, macOS 14 or later · [Release notes and SHA-256](https://github.com/YUMA-NAGAO/XRealDesk/releases/tag/v1.2.6)
+
+Quit XRealDesk, open the disk image, drag XRealDesk to Applications and launch it from there. Allow Screen Recording to show the displays in your glasses. Accessibility enables window restoration and focus changes.
+
+The download is ad-hoc signed and has no Apple notarization. macOS may block it on first launch. See [Apple’s guidance](https://support.apple.com/102445). If you use your own signing key, [update from source](#install-from-source) on the same Mac to keep that identity.
 
 This fork of [PlunderStruck/XRealDesk](https://github.com/PlunderStruck/XRealDesk) includes the Mac display in the workspace by default. It also includes the M1 Eco rendering changes and a fix for Mission Control and Launchpad.
 
@@ -29,7 +35,7 @@ Detection uses full-screen Dock window layers observed on macOS 15. It depends o
 
 ## Install from source
 
-Use Xcode with the macOS SDK. Run these commands from the root of this 1.2.5 source checkout.
+Use Xcode with the macOS SDK. Run these commands from the root of the source checkout.
 
 ```sh
 bash scripts/make-signing-cert.sh  # once, on the Mac you build on
@@ -150,6 +156,8 @@ The IMU protocol comes from the community reverse-engineering in
 [nrealAirLinuxDriver](https://gitlab.com/TheJackiMonster/nrealAirLinuxDriver). XRealDesk talks to the glasses directly and doesn't need the XREAL SDK or any driver.
 
 ## Testing the overview renderer
+
+We tested 1.2.6 on an M1 MacBook Air with XREAL Air, macOS 15.8.3, 120Hz Eco and the Dock on the left. With the new option enabled, each screen retained its own overview in both two- and three-screen layouts. We checked the glasses output, moved the pointer between screens and selected a test window on the rightmost screen. After holding Mission Control open for over 15 seconds, we observed the normal view again about half a second after closing it in both layouts. Launchpad remained centered. These checks used Control + ↑ and the system Launchpad app. The Metal test used simulated head motion.
 
 We tested 1.2.3 on macOS 15 with XREAL Air glasses and the Dock on the left. Mission Control and Launchpad appeared in the glasses with the pointer on either the Mac or a virtual display. After Mission Control stayed open for about 15 seconds, the normal view returned within a second of closing it.
 
