@@ -9,6 +9,8 @@ With Adaptive Idle-Save, 120Hz Eco can reuse the last frame while your head is s
 Eco can use a dedicated GPU shader when sharpening is guaranteed to run, with the standard shader as a fallback.
 When capture buffers change at the same resolution, the texture cache releases its references to unused surfaces from the old buffers.
 
+[Review four isolated 1.2.5 changes and reproduce the benchmarks](docs/performance-1.2.5.md)
+
 Version 1.2.4 speeds up **Subpixel text** at maximum **Strength**. The standard renderer samples three positions per pixel instead of five because the outer two have zero weight. Lower strengths, Eco rendering and default settings are unchanged.
 
 ### Mission Control and Launchpad
