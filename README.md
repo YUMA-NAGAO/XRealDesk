@@ -5,6 +5,7 @@
 This fork of [PlunderStruck/XRealDesk](https://github.com/PlunderStruck/XRealDesk) includes the Mac display in the workspace by default. It also includes the M1 Eco rendering changes and a fix for Mission Control and Launchpad.
 
 Version 1.2.5 makes fewer temporary memory allocations per frame when checking screen positions and preparing textures. **120Hz Eco** settings and image quality are unchanged.
+With Adaptive Idle-Save, 120Hz Eco can reuse the last frame while your head is still and the view has shifted by at most 0.008°, but always redraws when screen content changes.
 Eco can use a dedicated GPU shader when sharpening is guaranteed to run, with the standard shader as a fallback.
 When capture buffers change at the same resolution, the texture cache releases its references to unused surfaces from the old buffers.
 
