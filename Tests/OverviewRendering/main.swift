@@ -49,6 +49,25 @@ final class TestSurface: NSView {
     override func makeBackingLayer() -> CALayer { metal }
 }
 
+// Check the inclusive view limit and strict gyro / recent-motion limits before opening a window.
+do {
+    var c = Compositor.Config()
+    c.mode = .smart
+    c.style.ecoShader = true
+    func reuse(_ delta: Float = 0.008, fps: Float = 120, speed: Float = 0, recent: Float = 0) -> Bool {
+        Compositor.canReuseStillView(c, fps: fps, deltaDegrees: delta, speed: speed, recentRotation: recent)
+    }
+    let speed = SpatialMath.radians(0.3), recent = SpatialMath.radians(0.003)
+    precondition(reuse(speed: speed.nextDown, recent: recent.nextDown))
+    precondition(!reuse(Float(0.008).nextUp) && !reuse(speed: speed) && !reuse(recent: recent))
+    precondition(!reuse(fps: 60))
+    c.overviewLayout = ScreenLayout()
+    precondition(!reuse())
+    c.overviewLayout = nil
+    c.adaptiveIdleSave = false
+    precondition(!reuse())
+}
+
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
 guard let device = MTLCreateSystemDefaultDevice() else { fatalError("This test needs a Mac with Metal") }

@@ -236,6 +236,19 @@ final class Compositor: NSObject, CAMetalDisplayLinkDelegate, @unchecked Sendabl
     private var keyDrawn: [Double] = []
     private var unchangedFrames = 0
     private var unchangedStreak = 0
+
+    /// Reject turn onset on the gyro and slow pans on the measured 31 ms rotation.
+    /// The error is relative to the last successful draw (about 0.38 px at 0.008°),
+    /// never accumulated from a sequence of skipped callbacks.
+    static func canReuseStillView(_ cfg: Config, fps: Float, deltaDegrees: Float,
+                                  speed: Float, recentRotation: Float) -> Bool {
+        deltaDegrees <= 0.008 && speed < SpatialMath.radians(0.3)
+            && recentRotation < SpatialMath.radians(0.003)
+            && fps == 120 && cfg.adaptiveIdleSave && cfg.style.direct && cfg.style.ecoShader
+            && (cfg.mode == .anchored || cfg.mode == .smart)
+            && !cfg.preview && cfg.overviewLayout == nil
+    }
+
     private var shownSeq: [Int: UInt64] = [:]
     private var unshownCaptures: [Int: Int] = [:]
     private var captureToGlassesSum: [Int: Double] = [:]
@@ -671,9 +684,13 @@ final class Compositor: NSObject, CAMetalDisplayLinkDelegate, @unchecked Sendabl
         var head = lastHead
         var tracking = false
         var headSpeed: Float = 0
+        var stillRotation: Float = .infinity
         var headRate = SIMD3<Float>(repeating: 0)
         if let pose = hid.pose, now - pose.hostTime < 0.5 {
             headSpeed = simd_length(pose.angularVelocity)
+            if pose.warmedUp, pose.isStill, now - pose.hostTime < nominal {
+                stillRotation = pose.recentRotation
+            }
             headRate = pose.angularVelocity
             maxPoseAgeMs = max(maxPoseAgeMs, (now - pose.hostTime) * 1000)
             head = pose.predicted(to: target)
@@ -900,7 +917,8 @@ final class Compositor: NSObject, CAMetalDisplayLinkDelegate, @unchecked Sendabl
                 keyNow.append(Double(r.z)); keyNow.append(Double(r.w))
             }
         }
-        let viewMoved = lastDrawnView.map { SpatialMath.degrees(($0.inverse * viewRot).angle) > 0.002 } ?? true
+        let viewDelta = lastDrawnView.map { SpatialMath.degrees(($0.inverse * viewRot).angle) } ?? .infinity
+        let viewMoved = viewDelta > 0.002
         // Use display-link interval (`viewDt`) and gyro lookahead so the very first moving frame
         // enters the light 4-tap motion filter without a first-frame stutter.
         let viewSpeed = lastFrameView.map { SpatialMath.degrees(($0.inverse * viewRot).angle) / max(viewDt, 1e-3) } ?? 0
@@ -924,8 +942,13 @@ final class Compositor: NSObject, CAMetalDisplayLinkDelegate, @unchecked Sendabl
         let ov = overlayLock.withLock { $0 }
         renderer.overlay = (ov.items, ov.hide)
         keyNow.append(Double(ov.version))
-        let unchanged = !viewMoved && keyNow == keyDrawn && pendingSnapshot == nil
-        unchangedStreak = unchanged ? unchangedStreak + 1 : 0
+        let stillNoise = viewMoved && Self.canReuseStillView(cfg, fps: targetFPS, deltaDegrees: viewDelta,
+                                                            speed: headSpeed, recentRotation: stillRotation)
+            && manualInterval == nil && !stereo && !needsRecenter && anchorAnimStart == 0
+            && gaze == prevGaze && cursorGlide == nil && ov.items.isEmpty && !ov.hide
+        let unchanged = (!viewMoved || stillNoise) && keyNow == keyDrawn && pendingSnapshot == nil
+        // Only the original, tighter test can advance the late-start / park timer.
+        unchangedStreak = unchanged && !viewMoved ? unchangedStreak + 1 : 0
         if unchanged {
             unchangedFrames += 1
         } else if let target = drawable(), renderer.render(drawable: target, eyes: eyes,
