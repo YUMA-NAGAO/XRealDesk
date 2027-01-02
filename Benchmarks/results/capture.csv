@@ -1,0 +1,15 @@
+variant,stage,slots,retained_bytes,footprint_delta_bytes,hits,samples
+base,steady,6,32978304,33112128,234,240
+base,replacement_1,12,65956608,66076800,234,240
+base,replacement_2,18,98934912,99025088,234,240
+base,stopped,0,0,409664,0,0
+base,late_after_stop,6,32978304,33325184,0,6
+base,cycle_10,10,52071040,52510912,0,1200
+base,cycle_11,10,52071040,52576448,0,1200
+candidate,steady,6,32978304,33112128,234,240
+candidate,replacement_1,6,32978304,33161344,234,240
+candidate,replacement_2,6,32978304,33194112,234,240
+candidate,stopped,0,0,344064,0,0
+candidate,late_after_stop,0,0,344064,0,6
+candidate,cycle_10,10,52071040,52330624,1190,1200
+candidate,cycle_11,10,52071040,52428928,0,1200
